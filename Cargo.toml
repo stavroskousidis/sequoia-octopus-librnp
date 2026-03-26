@@ -17,6 +17,7 @@ license = "LGPL-2.0-or-later"
 edition = "2021"
 build = "build.rs"
 rust-version = "1.85"
+resolver = "3"
 
 [badges]
 gitlab = { repository = "sequoia-pgp/sequoia-octopus-librnp" }
