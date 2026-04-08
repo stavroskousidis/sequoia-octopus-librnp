@@ -37,7 +37,7 @@ pub fn str_to_rnp_buffer<S: AsRef<str>>(s: S) -> *mut c_char {
 /// Fails on embedded zeros.
 pub fn c_str_to_rnp_buffer<S: AsRef<[u8]>>(s: S) -> Option<*mut c_char> {
     let bytes = s.as_ref();
-    if bytes.iter().any(|b| *b == 0) {
+    if bytes.contains(&0) {
         return None;
     }
 

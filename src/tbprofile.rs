@@ -159,11 +159,7 @@ impl TBProfile {
         let mut thread_guard = tb_profile().0.lock().unwrap();
         *thread_guard = None;
 
-        if let Ok(r) = r {
-            r
-        } else {
-            None
-        }
+        r.unwrap_or_default()
     }
 
     /// Returns whether or not we find the encrypted passphrase file

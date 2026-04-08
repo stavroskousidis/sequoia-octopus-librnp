@@ -924,7 +924,7 @@ impl KeystoreData {
         // We even set this on error, as we want to throttle them too.
         self.keys_on_agent_last_refresh = SystemTime::now();
 
-        self.keys_on_agent.get(key).is_some()
+        self.keys_on_agent.contains(key)
     }
 
     /// Returns whether the key appears to be on the gpg agent.
@@ -962,7 +962,7 @@ impl KeystoreData {
             }
         };
 
-        (self.keys_on_agent.get(key).is_some(), expired)
+        (self.keys_on_agent.contains(key), expired)
     }
 
     /// Returns the number of certificates in the key store.
