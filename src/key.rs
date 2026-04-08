@@ -193,19 +193,19 @@ impl RnpKey {
         }
     }
 
-    fn cert(&mut self) -> Option<RwLockReadGuard<Cert>> {
+    fn cert(&mut self) -> Option<RwLockReadGuard<'_, Cert>> {
         self.find_cert();
         self.try_cert()
     }
-    pub(crate) fn try_cert(&self) -> Option<RwLockReadGuard<Cert>> {
+    pub(crate) fn try_cert(&self) -> Option<RwLockReadGuard<'_, Cert>> {
         self.cert.as_ref().map(|c| c.read().unwrap())
     }
 
-    fn cert_mut(&mut self) -> Option<RwLockWriteGuard<Cert>> {
+    fn cert_mut(&mut self) -> Option<RwLockWriteGuard<'_, Cert>> {
         self.find_cert();
         self.try_cert_mut()
     }
-    fn try_cert_mut(&self) -> Option<RwLockWriteGuard<Cert>> {
+    fn try_cert_mut(&self) -> Option<RwLockWriteGuard<'_, Cert>> {
         let ctx = unsafe { &*self.ctx };
         ctx.certs.read().mark_updated();
         self.cert.as_ref().map(|c| c.write().unwrap())

@@ -316,7 +316,7 @@ fn rnp_ffi_set_pass_provider(ctx: *mut RnpContext,
 }
 
 impl RnpContext {
-    pub fn policy(&self) -> RwLockReadGuard<StandardPolicy<'static>> {
+    pub fn policy(&self) -> RwLockReadGuard<'_, StandardPolicy<'static>> {
         self.policy.read().unwrap()
     }
 
