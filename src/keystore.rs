@@ -502,10 +502,7 @@ impl fmt::Debug for KeystoreData {
             writeln!(f, "    {} =>\n      {}",
                      g,
                      v.iter()
-                        .map(|e| {
-                            format!("{}",
-                                    e.fingerprint().to_string())
-                        })
+                        .map(|e| e.fingerprint().to_string())
                         .collect::<Vec<String>>().join(",\n      "))?;
         }
         writeln!(f, "  }}")?;
@@ -535,7 +532,7 @@ impl fmt::Debug for KeystoreData {
                      v.iter()
                         .map(|e| {
                             format!("{} (via {})",
-                                    e.fingerprint().to_string(),
+                                    e.fingerprint(),
                                     e.extra)
                         })
                         .collect::<Vec<String>>().join(",\n      "))?;
