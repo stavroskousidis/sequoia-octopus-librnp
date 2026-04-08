@@ -568,7 +568,10 @@ impl RnpContext {
             }
 
             let rnp_key = if let Some(cert) = cert {
-                RnpKey::new(self, key.into(), cert)
+                unsafe {
+                    // SAFETY: self is a &mut RnpContext so cannot be NULL
+                    RnpKey::new(self, key.into(), cert)
+                }
             } else {
                 RnpKey::without_cert(self, key.into())
             };

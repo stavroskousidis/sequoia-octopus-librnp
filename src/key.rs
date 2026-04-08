@@ -111,7 +111,8 @@ impl RnpKey {
         key
     }
 
-    pub fn new(ctx: *mut RnpContext,
+    // SAFETY: ctx must not be NULL.
+    pub unsafe fn new(ctx: *mut RnpContext,
                key: Key<UnspecifiedParts, UnspecifiedRole>,
                cert: &Cert) -> Self {
         rnp_function!(RnpKey::new, crate::TRACE);
