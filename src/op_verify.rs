@@ -2995,7 +2995,6 @@ mod tests {
     #[test]
     fn rfc9980_pkesk_symmetric_algorithm() -> openpgp::Result<()> {
         use openpgp::{Profile, policy::Policy, types::PublicKeyAlgorithm};
-        use crate::policy::OctopusPolicy;
         use crate::testdata::rfc9980;
 
         let ok = RNP_SUCCESS.as_u32();
@@ -3053,9 +3052,10 @@ mod tests {
                 assert_eq!(pkesks[0].pk_algo(), algo, "{}, {}", name, sym);
                 assert_eq!(seipd.version(), 1, "{}, {}", name, sym);
 
-                // The policy may reject the symmetric algorithm in
-                // any case.
-                let policy_ok = OctopusPolicy::default()
+                // The context's policy may reject the symmetric
+                // algorithm in any case.  It is configured from the
+                // system's crypto policy, if there is one.
+                let policy_ok = unsafe { &*ctx }.policy()
                     .symmetric_algorithm(sym).is_ok();
                 let aes = matches!(sym, SymmetricAlgorithm::AES128
                                    | SymmetricAlgorithm::AES192
@@ -3113,11 +3113,11 @@ mod tests {
         eprintln!("accepted: {:?}", accepted);
         eprintln!("rejected: {:?}", rejected);
         if crate::testdata::rfc9980::backend_has_rfc9980() == Some(true) {
-            use SymmetricAlgorithm::*;
             for name in ["A.1.1", "A.2.1"] {
-                assert_eq!(accepted.iter().filter(|(n, _)| *n == name)
-                           .map(|(_, a)| *a).collect::<Vec<_>>(),
-                           vec![AES128, AES192, AES256]);
+                // AES-256 is mandatory to implement (RFC 9980,
+                // Section 7.1).
+                assert!(accepted.contains(&(name, SymmetricAlgorithm::AES256)),
+                        "{}: AES-256 not tested", name);
                 assert!(rejected.iter().any(|(n, _)| *n == name),
                         "{}: no algorithm other than AES tested", name);
             }
