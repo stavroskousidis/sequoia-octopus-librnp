@@ -73,7 +73,7 @@ deny:
     - curl -o /tmp/deny.toml "https://gitlab.com/sequoia-pgp/common-ci/-/raw/main/deny.toml"
     - cargo deny --version
   script:
-    - cargo deny --color always check --config /tmp/deny.toml
+    - cargo deny --color always --config /tmp/deny.toml check
   after_script: []
 
 windows-gnu:
