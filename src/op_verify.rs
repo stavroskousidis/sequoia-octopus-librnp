@@ -929,6 +929,7 @@ impl<'a> Helper<'a> {
     {
         let fp = keypair.public().fingerprint();
         let (algo, sk) = pkesk.decrypt(keypair, algo)
+            .filter(|(algo, _)| Self::pkesk_allowed(pkesk, *algo))
             .and_then(|(algo, sk)| {
                 if decrypt(algo, &sk) { Some((algo, sk)) } else { None }
             })?;
@@ -956,6 +957,26 @@ impl<'a> Helper<'a> {
         }
 
         Some((algo, sk, recipient))
+    }
+
+    /// Returns whether we may use the session key that we decrypted
+    /// from `pkesk`, given the symmetric algorithm that the packet
+    /// names.
+    ///
+    /// This enforces the rule of RFC 9980, Section 4.3.1, see
+    /// [`crate::policy::check_pkesk_symmetric_algorithm`].
+    fn pkesk_allowed(pkesk: &PKESK, algo: Option<SymmetricAlgorithm>)
+                     -> bool
+    {
+        rnp_function!(Helper::pkesk_allowed, crate::TRACE);
+        if let Err(e) = crate::policy::check_pkesk_symmetric_algorithm(
+            pkesk.version(), pkesk.pk_algo(), algo)
+        {
+            t!("rejecting the session key: {}", e);
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -1204,6 +1225,8 @@ impl<'a> DecryptionHelper for Helper<'a> {
                                 pair = pair.with_cert(&vcert);
                             }
                             if pkesk.decrypt(&mut pair, algo)
+                                .filter(|(algo, _)|
+                                        Self::pkesk_allowed(pkesk, *algo))
                                 .map(|(algo, session_key)|
                                      decrypt(algo, &session_key))
                                 .unwrap_or(false)
@@ -2650,6 +2673,634 @@ mod tests {
                   vec![invalid, ok, pq]);
 
             rnp_try!(rnp_ffi_destroy(ctx));
+        }
+        Ok(())
+    }
+
+    /// What the interface reports about a decryption.
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecryptionInfo {
+        /// What rnp_op_verify_execute returned.
+        status: RnpResult,
+        /// The content of the output.
+        output: Vec<u8>,
+        /// For each signature, what rnp_op_verify_signature_get_status
+        /// returned, and the fingerprint of the key that
+        /// rnp_op_verify_signature_get_key returned, if any.
+        signatures: Vec<(RnpResult, Option<String>)>,
+        /// What rnp_op_verify_get_protection_info returned: the mode,
+        /// the cipher, and whether the protection is valid.
+        protection: (String, String, bool),
+        /// For each recipient, what rnp_recipient_get_keyid and
+        /// rnp_recipient_get_alg returned.
+        recipients: Vec<(String, String)>,
+        /// The same for the recipient that
+        /// rnp_op_verify_get_used_recipient returned, if any.
+        used_recipient: Option<(String, String)>,
+    }
+
+    /// Decrypts `message`, and returns what the interface reports.
+    ///
+    /// If `flags` is given, they are set using
+    /// rnp_op_verify_set_flags.
+    fn decryption_info(ctx: *mut RnpContext, message: &[u8],
+                       flags: Option<RnpVerifyFlags>)
+                       -> DecryptionInfo
+    {
+        use std::ffi::CStr;
+        use crate::buffer::rnp_buffer_destroy;
+        use crate::key::{rnp_key_get_fprint, rnp_key_handle_destroy};
+
+        // Returns the string, and frees the buffer.
+        let take = |s: *mut c_char| -> String {
+            assert!(! s.is_null());
+            let r = unsafe { CStr::from_ptr(s) }.to_str().unwrap()
+                .to_string();
+            unsafe { rnp_buffer_destroy(s as *mut c_void) };
+            r
+        };
+
+        // Returns the key ID and the algorithm of a recipient.
+        let recipient = |pkesk: *const PKESK| -> (String, String) {
+            let mut keyid: *mut c_char = null_mut();
+            rnp_try!(rnp_recipient_get_keyid(pkesk, &mut keyid as *mut _));
+            let mut alg: *mut c_char = null_mut();
+            rnp_try!(rnp_recipient_get_alg(pkesk, &mut alg as *mut _));
+            (take(keyid), take(alg))
+        };
+
+        let mut input: *mut RnpInput = null_mut();
+        rnp_try!(rnp_input_from_memory(
+            &mut input as *mut *mut _,
+            message.as_ptr(), message.len(), false));
+        let mut output: *mut RnpOutput = null_mut();
+        rnp_try!(rnp_output_to_memory(&mut output as *mut *mut _, 0));
+        let mut op: *mut RnpOpVerify = null_mut();
+        rnp_try!(rnp_op_verify_create(
+            &mut op as *mut *mut _, ctx, input, output));
+        if let Some(flags) = flags {
+            rnp_try!(rnp_op_verify_set_flags(op, flags));
+        }
+
+        let status = unsafe { rnp_op_verify_execute(op) };
+
+        let mut count = 0;
+        rnp_try!(rnp_op_verify_get_signature_count(op, &mut count as *mut _));
+        let mut signatures = Vec::new();
+        for i in 0..count {
+            let mut sig: *const RnpOpVerifySignature = std::ptr::null();
+            rnp_try!(rnp_op_verify_get_signature_at(
+                op, i, &mut sig as *mut *const _));
+            let status = unsafe { rnp_op_verify_signature_get_status(sig) };
+            let mut key: *mut RnpKey = null_mut();
+            unsafe {
+                rnp_op_verify_signature_get_key(sig, &mut key as *mut *mut _)
+            };
+            let key = if key.is_null() {
+                None
+            } else {
+                let mut fp: *mut c_char = null_mut();
+                rnp_try!(rnp_key_get_fprint(key, &mut fp as *mut *mut _));
+                rnp_try!(rnp_key_handle_destroy(key));
+                Some(take(fp))
+            };
+            signatures.push((status, key));
+        }
+
+        let mut mode: *mut c_char = null_mut();
+        let mut cipher: *mut c_char = null_mut();
+        let mut valid = false;
+        rnp_try!(rnp_op_verify_get_protection_info(
+            op, &mut mode as *mut _, &mut cipher as *mut _,
+            &mut valid as *mut _));
+        let protection = (take(mode), take(cipher), valid);
+
+        let mut count = 0;
+        rnp_try!(rnp_op_verify_get_recipient_count(op, &mut count as *mut _));
+        let mut recipients = Vec::new();
+        for i in 0..count {
+            let mut pkesk: *const PKESK = std::ptr::null();
+            rnp_try!(rnp_op_verify_get_recipient_at(
+                op, i, &mut pkesk as *mut _));
+            recipients.push(recipient(pkesk));
+        }
+        let mut pkesk: *const PKESK = std::ptr::null();
+        rnp_try!(rnp_op_verify_get_used_recipient(op, &mut pkesk as *mut _));
+        let used_recipient =
+            if pkesk.is_null() { None } else { Some(recipient(pkesk)) };
+
+        let mut buf: *mut u8 = null_mut();
+        let mut len: size_t = 0;
+        rnp_try!(rnp_output_memory_get_buf(
+            output, &mut buf as *mut *mut _, &mut len as *mut _, false));
+        let output_data = if len > 0 {
+            unsafe { std::slice::from_raw_parts(buf, len) }.to_vec()
+        } else {
+            Vec::new()
+        };
+
+        rnp_try!(rnp_op_verify_destroy(op));
+        rnp_try!(rnp_input_destroy(input));
+        rnp_try!(rnp_output_destroy(output));
+
+        DecryptionInfo {
+            status,
+            output: output_data,
+            signatures,
+            protection,
+            recipients,
+            used_recipient,
+        }
+    }
+
+    /// Returns the key ID of a key with the given version and
+    /// fingerprint (RFC 9580, Sections 5.5.4.2 and 5.5.4.3).
+    fn rfc9980_keyid(version: u32, fingerprint: &str) -> String {
+        match version {
+            4 => fingerprint[24..].into(),
+            6 => fingerprint[..16].into(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Returns the PKESK packets and the SEIPD packet of `message`,
+    /// which is not decrypted.
+    fn encryption_packets(message: &[u8])
+                          -> (Vec<PKESK>, openpgp::packet::SEIP)
+    {
+        let pile = openpgp::PacketPile::from_bytes(message).unwrap();
+        let mut pkesks = Vec::new();
+        let mut seipd = Vec::new();
+        for p in pile.children() {
+            match p {
+                openpgp::Packet::PKESK(p) => pkesks.push(p.clone()),
+                openpgp::Packet::SEIP(p) => seipd.push(p.clone()),
+                p => panic!("unexpected packet: {:?}", p.tag()),
+            }
+        }
+        assert_eq!(seipd.len(), 1);
+        (pkesks, seipd.pop().unwrap())
+    }
+
+    /// Decrypts the encrypted and signed messages of RFC 9980,
+    /// Appendix A, and checks what the interface reports about them.
+    ///
+    /// These are encrypted to an ML-KEM-768+X25519 or
+    /// ML-KEM-1024+X448 subkey, with a v6 PKESK packet and a v2 SEIPD
+    /// packet, or, for the v4 key of A.2, also with a v3 PKESK packet
+    /// and a v1 SEIPD packet (A.2.3).  They are signed by the primary
+    /// key: Ed25519, ML-DSA-65+Ed25519, ML-DSA-87+Ed448, or
+    /// SLH-DSA-SHAKE-128s.
+    ///
+    /// With a cryptographic backend that does not support the ML-KEM
+    /// composite, the decryption fails cleanly: no plaintext, no
+    /// signature, and no protection is reported.  Whether it decrypts
+    /// agrees with what rnp_supports_feature reports about the
+    /// algorithm.
+    #[test]
+    fn rfc9980_messages() -> openpgp::Result<()> {
+        use openpgp::types::PublicKeyAlgorithm;
+        use crate::testdata::rfc9980::*;
+
+        let ok = RNP_SUCCESS.as_u32();
+        let failed = RNP_ERROR_DECRYPT_FAILED.as_u32();
+        let unprotected =
+            ("none".to_string(), "PLAINTEXT".to_string(), false);
+
+        let mut sections = Vec::new();
+        let mut decrypted = Vec::new();
+        for m in MESSAGES {
+            let v = m.key();
+            let subkey_algo = PublicKeyAlgorithm::from(v.subkey.algo);
+            let primary_algo = PublicKeyAlgorithm::from(v.primary.algo);
+            sections.push(m.section);
+
+            // Make sure that we test what we mean to test.
+            let (pkesks, seipd) = encryption_packets(m.message);
+            assert_eq!(pkesks.len(), 1, "{}", m.section);
+            let pkesk = &pkesks[0];
+            assert_eq!(pkesk.version(), m.pkesk_version, "{}", m.section);
+            assert_eq!(pkesk.pk_algo(), subkey_algo, "{}", m.section);
+            assert_eq!(seipd.version(), m.seipd_version, "{}", m.section);
+            let keyid = rfc9980_keyid(v.version, v.subkey.fingerprint);
+            assert_eq!(pkesk.recipient().map(|h| KeyID::from(h).to_hex()),
+                       Some(keyid.clone()), "{}", m.section);
+            if let Some(openpgp::KeyHandle::Fingerprint(fp)) =
+                pkesk.recipient()
+            {
+                assert_eq!(fp.to_hex(), v.subkey.fingerprint,
+                           "{}", m.section);
+            } else {
+                assert_eq!(m.pkesk_version, 3, "{}", m.section);
+            }
+
+            // What we expect if the message is decrypted.
+            let protection = match &seipd {
+                openpgp::packet::SEIP::V2(p) => (
+                    RnpProtectionMode::Aead(p.aead()).to_rnp_id().to_string(),
+                    p.symmetric_algo().to_rnp_id().to_string(),
+                    true),
+                // The symmetric algorithm is encrypted.  The session
+                // key that RFC 9980 gives for A.2.3 has 256 bits, and
+                // with a v3 PKESK packet the algorithm must be AES
+                // (RFC 9980, Section 4.3.1).
+                _ => ("cfb-mdc".to_string(), "AES256".to_string(), true),
+            };
+            let recipient = (keyid.clone(), v.subkey.name.to_string());
+
+            let decrypts = supported(subkey_algo);
+            // What we report about the algorithm must agree with
+            // what we do with it.
+            let name = std::ffi::CString::new(v.subkey.name)?;
+            let mut reported = ! decrypts;
+            rnp_try!(crate::features::rnp_supports_feature(
+                b"public key algorithm\x00".as_ptr() as *const c_char,
+                name.as_ptr(), &mut reported as *mut _));
+            assert_eq!(reported, decrypts, "{}", m.section);
+            if decrypts {
+                // The signature algorithms come with the same
+                // backends as the encryption algorithms.
+                assert!(supported(primary_algo), "{}", m.section);
+                decrypted.push(m.section);
+            }
+
+            let ctx = ctx_with_certs(&[&Cert::from_bytes(v.tsk)?]);
+            for flags in [None, Some(RNP_VERIFY_REQUIRE_ALL_SIGS)] {
+                let info = decryption_info(ctx, m.message, flags);
+                if decrypts {
+                    assert_eq!(info, DecryptionInfo {
+                        status: ok,
+                        output: SIGNED_DATA.to_vec(),
+                        signatures: vec![
+                            (ok, Some(v.primary.fingerprint.into()))],
+                        protection: protection.clone(),
+                        recipients: vec![recipient.clone()],
+                        used_recipient: Some(recipient.clone()),
+                    }, "{}, {:?}", m.section, flags);
+                } else {
+                    assert_eq!(info, DecryptionInfo {
+                        status: failed,
+                        output: vec![],
+                        signatures: vec![],
+                        protection: unprotected.clone(),
+                        recipients: vec![recipient.clone()],
+                        used_recipient: None,
+                    }, "{}, {:?}", m.section, flags);
+                }
+            }
+            rnp_try!(rnp_ffi_destroy(ctx));
+
+            // Without the secret key, or without any key.
+            for certs in [vec![v.cert()], vec![]] {
+                let ctx = ctx_with_certs(&certs.iter().collect::<Vec<_>>());
+                assert_eq!(decryption_info(ctx, m.message, None),
+                           DecryptionInfo {
+                               status: failed,
+                               output: vec![],
+                               signatures: vec![],
+                               protection: unprotected.clone(),
+                               recipients: vec![recipient.clone()],
+                               used_recipient: None,
+                           }, "{}, {} certificates",
+                           m.section, certs.len());
+                rnp_try!(rnp_ffi_destroy(ctx));
+            }
+        }
+
+        // These are the messages of RFC 9980, Appendix A.
+        assert_eq!(sections, vec!["A.1.3", "A.2.3", "A.2.4",
+                                  "A.3.3", "A.4.3", "A.5.3"]);
+        // Make sure that we decrypted them where we know that we can.
+        if let Some(has) = backend_has_rfc9980() {
+            assert_eq!(decrypted.len(), if has { 6 } else { 0 },
+                       "{}", openpgp::crypto::backend());
+        }
+        Ok(())
+    }
+
+    /// RFC 9980, Section 4.3.1: with a v3 PKESK packet for an ML-KEM
+    /// composite, the symmetric algorithm must be AES-128, AES-192,
+    /// or AES-256.
+    ///
+    /// Encrypts MESSAGE with a v3 PKESK packet and a v1 SEIPD packet
+    /// using each symmetric algorithm that the backend supports, to
+    /// the ML-KEM-768+X25519 subkeys of A.1.1 (a v6 key) and A.2.1 (a
+    /// v4 key) of RFC 9980, Appendix A, and, for comparison, to the
+    /// ECDH subkey of a v4 certificate, which the rule does not
+    /// constrain.
+    ///
+    /// Sequoia does not write a v3 PKESK packet for
+    /// ML-KEM-1024+X448, and making the messages requires a backend
+    /// that supports ML-KEM-768+X25519.
+    #[test]
+    fn rfc9980_pkesk_symmetric_algorithm() -> openpgp::Result<()> {
+        use openpgp::{Profile, policy::Policy, types::PublicKeyAlgorithm};
+        use crate::policy::OctopusPolicy;
+        use crate::testdata::rfc9980;
+
+        let ok = RNP_SUCCESS.as_u32();
+        let failed = RNP_ERROR_DECRYPT_FAILED.as_u32();
+
+        let (classic, _) = CertBuilder::general_purpose(Some("classic"))
+            .set_profile(Profile::RFC4880)?
+            .generate()?;
+        let a11 = Cert::from_bytes(rfc9980::VECTORS[0].tsk)?;
+        let a21 = Cert::from_bytes(rfc9980::VECTORS[1].tsk)?;
+        assert_eq!(rfc9980::VECTORS[0].section, "A.1.1");
+        assert_eq!(rfc9980::VECTORS[1].section, "A.2.1");
+
+        // What was rejected and what was accepted, by key.
+        let mut rejected: Vec<(&str, SymmetricAlgorithm)> = Vec::new();
+        let mut accepted: Vec<(&str, SymmetricAlgorithm)> = Vec::new();
+        for (name, cert, algo) in [
+            ("A.1.1", &a11, PublicKeyAlgorithm::MLKEM768_X25519),
+            ("A.2.1", &a21, PublicKeyAlgorithm::MLKEM768_X25519),
+            ("ECDH", &classic, PublicKeyAlgorithm::ECDH),
+        ] {
+            let subkey = cert.keys().subkeys()
+                .filter(|ka| ka.key().pk_algo() == algo)
+                .next().expect("an encryption subkey").key().clone();
+            if ! supported(algo) {
+                eprintln!("{} is not supported by the cryptographic \
+                           backend, not testing {}", algo, name);
+                continue;
+            }
+
+            let ctx = ctx_with_certs(&[cert]);
+            for sym in (1..=13).map(SymmetricAlgorithm::from) {
+                if ! sym.is_supported() {
+                    continue;
+                }
+
+                let recipient = Recipient::new(
+                    Features::empty().set_seipdv1(),
+                    Some(openpgp::KeyHandle::from(subkey.keyid())),
+                    &subkey);
+                let mut sink = Vec::new();
+                let message = Message::new(&mut sink);
+                let message =
+                    Encryptor::for_recipients(message, vec![recipient])
+                    .symmetric_algo(sym)
+                    .build()?;
+                let mut message = LiteralWriter::new(message).build()?;
+                message.write_all(MESSAGE)?;
+                message.finalize()?;
+
+                // Make sure that we test what we mean to test.
+                let (pkesks, seipd) = encryption_packets(&sink);
+                assert_eq!(pkesks.len(), 1);
+                assert_eq!(pkesks[0].version(), 3, "{}, {}", name, sym);
+                assert_eq!(pkesks[0].pk_algo(), algo, "{}, {}", name, sym);
+                assert_eq!(seipd.version(), 1, "{}, {}", name, sym);
+
+                // The policy may reject the symmetric algorithm in
+                // any case.
+                let policy_ok = OctopusPolicy::default()
+                    .symmetric_algorithm(sym).is_ok();
+                let aes = matches!(sym, SymmetricAlgorithm::AES128
+                                   | SymmetricAlgorithm::AES192
+                                   | SymmetricAlgorithm::AES256);
+                // Whether we may use the session key that we
+                // decrypted from the PKESK packet.
+                let pkesk_ok = aes || algo == PublicKeyAlgorithm::ECDH;
+                let allowed = policy_ok && pkesk_ok;
+                if algo != PublicKeyAlgorithm::ECDH && policy_ok {
+                    if aes {
+                        accepted.push((name, sym));
+                    } else {
+                        rejected.push((name, sym));
+                    }
+                }
+
+                let recipient = (subkey.keyid().to_hex(),
+                                 algo.to_rnp_id().to_string());
+                let info = decryption_info(ctx, &sink, None);
+                if allowed {
+                    assert_eq!(info, DecryptionInfo {
+                        status: ok,
+                        output: MESSAGE.to_vec(),
+                        signatures: vec![],
+                        protection: ("cfb-mdc".into(),
+                                     sym.to_rnp_id().into(), true),
+                        recipients: vec![recipient.clone()],
+                        used_recipient: Some(recipient),
+                    }, "{}, {}", name, sym);
+                } else {
+                    assert_eq!(info, DecryptionInfo {
+                        status: failed,
+                        output: vec![],
+                        signatures: vec![],
+                        protection: ("none".into(), "PLAINTEXT".into(),
+                                     false),
+                        recipients: vec![recipient.clone()],
+                        // If the policy rejects the symmetric
+                        // algorithm, Sequoia does so after we
+                        // decrypted the session key, and the PKESK
+                        // packet is reported as used although the
+                        // decryption failed.
+                        used_recipient: if pkesk_ok {
+                            Some(recipient)
+                        } else {
+                            None
+                        },
+                    }, "{}, {}", name, sym);
+                }
+            }
+            rnp_try!(rnp_ffi_destroy(ctx));
+        }
+
+        // Make sure that we tested what we mean to test.
+        eprintln!("accepted: {:?}", accepted);
+        eprintln!("rejected: {:?}", rejected);
+        if crate::testdata::rfc9980::backend_has_rfc9980() == Some(true) {
+            use SymmetricAlgorithm::*;
+            for name in ["A.1.1", "A.2.1"] {
+                assert_eq!(accepted.iter().filter(|(n, _)| *n == name)
+                           .map(|(_, a)| *a).collect::<Vec<_>>(),
+                           vec![AES128, AES192, AES256]);
+                assert!(rejected.iter().any(|(n, _)| *n == name),
+                        "{}: no algorithm other than AES tested", name);
+            }
+        } else if crate::testdata::rfc9980::backend_has_rfc9980()
+            == Some(false)
+        {
+            assert!(accepted.is_empty() && rejected.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Returns `message` with its only PKESK packet replaced by the
+    /// result of `f`.
+    fn with_pkesk<F>(message: &[u8], f: F) -> Vec<u8>
+    where
+        F: Fn(&PKESK) -> PKESK,
+    {
+        let pile = openpgp::PacketPile::from_bytes(message).unwrap();
+        let packets = pile.into_children().map(|p| match p {
+            openpgp::Packet::PKESK(p) => f(&p).into(),
+            p => p,
+        }).collect::<Vec<openpgp::Packet>>();
+        openpgp::PacketPile::from(packets).to_vec().unwrap()
+    }
+
+    /// RFC 9980, Section 4.2: a session key is decrypted only if
+    /// both the ECDH and the ML-KEM component contribute to the key
+    /// encryption key.
+    ///
+    /// Modifies the PKESK packets of the encrypted messages of RFC
+    /// 9980, Appendix A, one octet at a time: of the ECDH ciphertext,
+    /// of the ML-KEM ciphertext, and of the encrypted session key;
+    /// for the v3 PKESK packet of A.2.3 also the symmetric algorithm,
+    /// which is not encrypted.  None decrypts.
+    ///
+    /// With a cryptographic backend that does not support the
+    /// algorithms, this shows nothing: there, the unmodified messages
+    /// do not decrypt either.
+    #[test]
+    fn rfc9980_modified_pkesks() -> openpgp::Result<()> {
+        use openpgp::crypto::mpi::Ciphertext;
+        use openpgp::types::PublicKeyAlgorithm;
+        use crate::testdata::rfc9980::*;
+
+        let ok = RNP_SUCCESS.as_u32();
+        let failed = RNP_ERROR_DECRYPT_FAILED.as_u32();
+
+        // Flips the lowest bit of the octet at `i`.
+        fn flip(octets: &[u8], i: usize) -> Vec<u8> {
+            let mut octets = octets.to_vec();
+            octets[i] ^= 1;
+            octets
+        }
+
+        // Returns the ECDH ciphertext, the ML-KEM ciphertext, and the
+        // encrypted session key.
+        fn parts(esk: &Ciphertext) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            match esk {
+                Ciphertext::MLKEM768_X25519 { ecdh, mlkem, esk } =>
+                    (ecdh.to_vec(), mlkem.to_vec(), esk.to_vec()),
+                Ciphertext::MLKEM1024_X448 { ecdh, mlkem, esk } =>
+                    (ecdh.to_vec(), mlkem.to_vec(), esk.to_vec()),
+                c => panic!("unexpected ciphertext: {:?}", c),
+            }
+        }
+
+        // Returns a ciphertext of the same algorithm made of the
+        // given parts.
+        fn make(like: &Ciphertext, ecdh: Vec<u8>, mlkem: Vec<u8>,
+                esk: Vec<u8>) -> Ciphertext {
+            match like {
+                Ciphertext::MLKEM768_X25519 { .. } =>
+                    Ciphertext::MLKEM768_X25519 {
+                        ecdh: Box::new(ecdh.try_into().unwrap()),
+                        mlkem: Box::new(mlkem.try_into().unwrap()),
+                        esk: esk.into(),
+                    },
+                Ciphertext::MLKEM1024_X448 { .. } =>
+                    Ciphertext::MLKEM1024_X448 {
+                        ecdh: Box::new(ecdh.try_into().unwrap()),
+                        mlkem: Box::new(mlkem.try_into().unwrap()),
+                        esk: esk.into(),
+                    },
+                c => panic!("unexpected ciphertext: {:?}", c),
+            }
+        }
+
+        let mut tested = 0;
+        for m in MESSAGES {
+            let v = m.key();
+            let algo = PublicKeyAlgorithm::from(v.subkey.algo);
+            if ! supported(algo) {
+                eprintln!("{} is not supported by the cryptographic \
+                           backend, not testing {}", algo, m.section);
+                continue;
+            }
+            let ctx = ctx_with_certs(&[&Cert::from_bytes(v.tsk)?]);
+
+            let (pkesks, _) = encryption_packets(m.message);
+            let esk = match &pkesks[0] {
+                PKESK::V3(p) => p.esk().clone(),
+                PKESK::V6(p) => p.esk().clone(),
+                p => panic!("unexpected PKESK: {:?}", p),
+            };
+            let (ecdh, mlkem, wrapped) = parts(&esk);
+            // RFC 9980, Table 4.
+            assert_eq!((ecdh.len(), mlkem.len()),
+                       match algo {
+                           PublicKeyAlgorithm::MLKEM768_X25519 => (32, 1088),
+                           _ => (56, 1568),
+                       }, "{}", m.section);
+
+            let mut modified = Vec::new();
+            for i in [0, ecdh.len() - 1] {
+                modified.push((format!("ECDH ciphertext, octet {}", i),
+                               make(&esk, flip(&ecdh, i), mlkem.clone(),
+                                    wrapped.clone())));
+            }
+            for i in [0, mlkem.len() / 2, mlkem.len() - 1] {
+                modified.push((format!("ML-KEM ciphertext, octet {}", i),
+                               make(&esk, ecdh.clone(), flip(&mlkem, i),
+                                    wrapped.clone())));
+            }
+            let last = wrapped.len() - 1;
+            modified.push((format!("encrypted session key, octet {}", last),
+                           make(&esk, ecdh.clone(), mlkem.clone(),
+                                flip(&wrapped, last))));
+            if m.pkesk_version == 3 {
+                // With a v3 PKESK packet, the symmetric algorithm
+                // precedes the encrypted session key in plaintext
+                // (RFC 9980, Section 4.3.1).  The message uses
+                // AES-256.
+                assert_eq!(wrapped[0], 9, "{}", m.section);
+                for sym in [SymmetricAlgorithm::AES128,
+                            SymmetricAlgorithm::Twofish,
+                            SymmetricAlgorithm::Camellia256]
+                {
+                    let mut w = wrapped.clone();
+                    w[0] = sym.into();
+                    modified.push((format!("symmetric algorithm {}", sym),
+                                   make(&esk, ecdh.clone(), mlkem.clone(),
+                                        w)));
+                }
+            }
+
+            // The unmodified message, serialized again, decrypts.
+            let message = with_pkesk(m.message, |p| p.clone());
+            let info = decryption_info(ctx, &message, None);
+            assert_eq!((info.status, &info.output[..]),
+                       (ok, SIGNED_DATA), "{}", m.section);
+
+            for (what, c) in modified {
+                let message = with_pkesk(m.message, |p| {
+                    let mut p = p.clone();
+                    match &mut p {
+                        PKESK::V3(p) => { p.set_esk(c.clone()); },
+                        PKESK::V6(p) => { p.set_esk(c.clone()); },
+                        p => panic!("unexpected PKESK: {:?}", p),
+                    }
+                    p
+                });
+                assert_ne!(message, m.message);
+                let info = decryption_info(ctx, &message, None);
+                assert_eq!(info, DecryptionInfo {
+                    status: failed,
+                    output: vec![],
+                    signatures: vec![],
+                    protection: ("none".into(), "PLAINTEXT".into(), false),
+                    recipients: vec![(
+                        rfc9980_keyid(v.version, v.subkey.fingerprint),
+                        v.subkey.name.into())],
+                    used_recipient: None,
+                }, "{}, {}", m.section, what);
+                tested += 1;
+            }
+            rnp_try!(rnp_ffi_destroy(ctx));
+        }
+
+        // Make sure that we tested what we mean to test: six
+        // modifications of each message, and three more of A.2.3.
+        if let Some(has) = backend_has_rfc9980() {
+            assert_eq!(tested, if has { 6 * 6 + 3 } else { 0 },
+                       "{}", openpgp::crypto::backend());
         }
         Ok(())
     }

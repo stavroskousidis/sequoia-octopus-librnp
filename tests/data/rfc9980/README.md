@@ -28,3 +28,18 @@ Secret Key of the same appendix.
 | A.5.4.asc | A.5.1.asc | SLH-DSA-SHAKE-128s | SHA2-256       |
 | A.6.3.asc | A.6.1.asc | SLH-DSA-SHAKE-128f | SHA2-256       |
 | A.7.3.asc | A.7.1.asc | SLH-DSA-SHAKE-256s | SHA2-512       |
+
+`A.N.M.asc` with M = 3 for A.1, A.3, A.4 and A.5, and with M = 3 or 4
+for A.2, is the encrypted and signed message of Appendix A.N.M, copied
+the same way.  Each contains the literal data "Testing\n", is
+encrypted to the subkey of the Transferable Secret Key of the same
+appendix, and is signed by its primary key.
+
+| File      | Encrypted to      | PKESK | SEIPD | Signed by          |
+|-----------|-------------------|-------|-------|--------------------|
+| A.1.3.asc | ML-KEM-768+X25519 | v6    | v2    | Ed25519            |
+| A.2.3.asc | ML-KEM-768+X25519 | v3    | v1    | Ed25519            |
+| A.2.4.asc | ML-KEM-768+X25519 | v6    | v2    | Ed25519            |
+| A.3.3.asc | ML-KEM-768+X25519 | v6    | v2    | ML-DSA-65+Ed25519  |
+| A.4.3.asc | ML-KEM-1024+X448  | v6    | v2    | ML-DSA-87+Ed448    |
+| A.5.3.asc | ML-KEM-768+X25519 | v6    | v2    | SLH-DSA-SHAKE-128s |
