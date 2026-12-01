@@ -5,8 +5,14 @@
 //! crypto policy and by `rnp_add_security_rule`, plus the rules of
 //! RFC 9980 that are neither cryptography nor encoding, and that
 //! `sequoia-openpgp` therefore does not enforce.  Currently, these
-//! are the key version binding, the signature version binding, and
-//! the minimum digest size of signatures.
+//! are the key version binding, the signature version binding, the
+//! minimum digest size of signatures, and the symmetric algorithms
+//! allowed in a v3 PKESK packet.
+//!
+//! Sequoia asks the policy about a PKESK packet and about the
+//! symmetric algorithm of the message, but never about the two
+//! together.  We check the last rule where we decrypt a PKESK packet,
+//! see `check_pkesk_symmetric_algorithm`.
 //!
 //! A key that violates a rule is treated like any other key that the
 //! policy rejects: it is kept in the keyring, it is listed, and it is
@@ -187,6 +193,40 @@ pub fn check_digest_size(pk_algo: PublicKeyAlgorithm,
     }
 }
 
+/// Checks the symmetric algorithm of a v3 PKESK packet of RFC 9980.
+///
+/// With a v3 PKESK packet for one of the ML-KEM composites, the
+/// symmetric algorithm must be AES-128, AES-192, or AES-256 (RFC
+/// 9980, Section 4.3.1).  `sym_algo` is the symmetric algorithm that
+/// the packet names; a v6 PKESK packet names none, and the rule does
+/// not apply to it.
+///
+/// This does not constrain any other algorithm, known or unknown.
+pub fn check_pkesk_symmetric_algorithm(version: u8,
+                                       pk_algo: PublicKeyAlgorithm,
+                                       sym_algo: Option<SymmetricAlgorithm>)
+                                       -> Result<()>
+{
+    use PublicKeyAlgorithm::*;
+    use SymmetricAlgorithm::*;
+
+    match pk_algo {
+        MLKEM768_X25519 | MLKEM1024_X448 if version == 3 => (),
+        _ => return Ok(()),
+    }
+
+    match sym_algo {
+        Some(AES128) | Some(AES192) | Some(AES256) => Ok(()),
+        _ => Err(Error::PolicyViolation(
+            format!("v3 PKESK packet using {} with {} \
+                     (RFC 9980, Section 4.3.1)",
+                    pk_algo,
+                    sym_algo.map(|a| a.to_string())
+                        .unwrap_or_else(|| "no symmetric algorithm".into())),
+            None).into()),
+    }
+}
+
 /// Checks the rules of RFC 9980 for signatures: the signature version
 /// binding, and the minimum digest size.
 ///
@@ -347,6 +387,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What RFC 9980, Section 4.3.1 says about the symmetric
+    /// algorithm of a PKESK packet.
+    #[test]
+    fn pkesk_symmetric_algorithm() {
+        use PublicKeyAlgorithm::*;
+        use SymmetricAlgorithm::*;
+
+        let ok = |version, pk_algo, sym_algo| {
+            check_pkesk_symmetric_algorithm(version, pk_algo, sym_algo)
+                .is_ok()
+        };
+
+        let mut sym_algos = (0..=255)
+            .map(|id| Some(SymmetricAlgorithm::from(id)))
+            .collect::<Vec<_>>();
+        sym_algos.push(None);
+
+        for id in 0..=255 {
+            let pk_algo = PublicKeyAlgorithm::from(id);
+            for version in [2, 3, 4, 5, 6, 7] {
+                for &sym_algo in &sym_algos {
+                    // "In the case of v3 PKESK packets for ML-KEM
+                    // composite schemes, the symmetric algorithm used
+                    // MUST be AES-128, AES-192 or AES-256 (algorithm
+                    // IDs 7, 8, or 9)."
+                    let expected = ! (version == 3 && (id == 35 || id == 36))
+                        || matches!(sym_algo.map(u8::from),
+                                    Some(7) | Some(8) | Some(9));
+                    assert_eq!(ok(version, pk_algo, sym_algo), expected,
+                               "v{} PKESK, {}, {:?}",
+                               version, id, sym_algo);
+                }
+            }
+        }
+
+        // Spot checks with names.
+        assert!(ok(3, MLKEM768_X25519, Some(AES256)));
+        assert!(! ok(3, MLKEM768_X25519, Some(Camellia256)));
+        assert!(! ok(3, MLKEM1024_X448, Some(Twofish)));
+        assert!(! ok(3, MLKEM1024_X448, None));
+        assert!(ok(6, MLKEM1024_X448, None));
+        assert!(ok(3, X25519, Some(Camellia256)));
+        assert!(ok(3, ECDH, Some(Twofish)));
+
+        let e = check_pkesk_symmetric_algorithm(
+            3, MLKEM768_X25519, Some(Twofish)).unwrap_err();
+        assert!(matches!(e.downcast_ref::<Error>(),
+                         Some(Error::PolicyViolation(_, None))));
+        let e = e.to_string();
+        assert!(e.contains("v3 PKESK packet using ML-KEM-768+X25519 with \
+                            Twofish (RFC 9980, Section 4.3.1)"),
+                "{}", e);
     }
 
     /// The error names what is wrong.

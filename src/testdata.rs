@@ -298,6 +298,79 @@ pub mod rfc9980 {
             signer: "A.7.1",
         },
     ];
+
+    /// An encrypted and signed message of Appendix A.
+    ///
+    /// Each contains `SIGNED_DATA`, is encrypted to the subkey of a
+    /// Transferable Secret Key, and is signed by its primary key.
+    pub struct TestMessage {
+        /// The section of RFC 9980 containing the message.
+        pub section: &'static str,
+        /// The message.
+        pub message: &'static [u8],
+        /// The section of RFC 9980 containing the Transferable Secret
+        /// Key.
+        pub key: &'static str,
+        /// The version of the PKESK packet, as given in Appendix A.
+        pub pkesk_version: u8,
+        /// The version of the SEIPD packet, as given in Appendix A.
+        pub seipd_version: u8,
+    }
+
+    impl TestMessage {
+        /// Returns the Transferable Secret Key, and what we expect
+        /// for its keys.
+        pub fn key(&self) -> &'static TestVector {
+            VECTORS.iter().find(|v| v.section == self.key)
+                .expect("the key is one of the test vectors")
+        }
+    }
+
+    /// The encrypted and signed messages of Appendix A.
+    pub const MESSAGES: &[TestMessage] = &[
+        TestMessage {
+            section: "A.1.3",
+            message: include_bytes!("../tests/data/rfc9980/A.1.3.asc"),
+            key: "A.1.1",
+            pkesk_version: 6,
+            seipd_version: 2,
+        },
+        TestMessage {
+            section: "A.2.3",
+            message: include_bytes!("../tests/data/rfc9980/A.2.3.asc"),
+            key: "A.2.1",
+            pkesk_version: 3,
+            seipd_version: 1,
+        },
+        TestMessage {
+            section: "A.2.4",
+            message: include_bytes!("../tests/data/rfc9980/A.2.4.asc"),
+            key: "A.2.1",
+            pkesk_version: 6,
+            seipd_version: 2,
+        },
+        TestMessage {
+            section: "A.3.3",
+            message: include_bytes!("../tests/data/rfc9980/A.3.3.asc"),
+            key: "A.3.1",
+            pkesk_version: 6,
+            seipd_version: 2,
+        },
+        TestMessage {
+            section: "A.4.3",
+            message: include_bytes!("../tests/data/rfc9980/A.4.3.asc"),
+            key: "A.4.1",
+            pkesk_version: 6,
+            seipd_version: 2,
+        },
+        TestMessage {
+            section: "A.5.3",
+            message: include_bytes!("../tests/data/rfc9980/A.5.3.asc"),
+            key: "A.5.1",
+            pkesk_version: 6,
+            seipd_version: 2,
+        },
+    ];
 }
 
 /// Keys for testing the key version binding of RFC 9980, Section 3.5.
