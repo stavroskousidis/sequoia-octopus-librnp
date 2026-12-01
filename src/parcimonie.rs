@@ -291,7 +291,7 @@ impl<P: Policy + 'static> ParcimonieServer<P> {
             // Do this is parallel.  Not to be fast, but to overlap I/O.
             let mut requests = JoinSet::new();
             for ks in keyservers.iter().map(
-                |ks| net::KeyServer::with_client(ks, http_client.clone()))
+                |ks| net::KeyServer::with_client(ks, Box::new(http_client.clone())))
                 .collect::<openpgp::Result<Vec<_>>>()?
             {
                 let fp = fpr.clone();
@@ -307,10 +307,11 @@ impl<P: Policy + 'static> ParcimonieServer<P> {
             }
             for email in emails {
                 let client = http_client.clone();
+                let options = sequoia_net::HttpClientOptions::certificate();
                 let email = email.clone();
                 requests.spawn(async move {
                     let results =
-                        net::wkd::get(&client, &email).await;
+                        net::wkd::get_with_client(&client, &options, &email).await;
                     Response {
                         query: Query::Address(email.to_string()),
                         results,
