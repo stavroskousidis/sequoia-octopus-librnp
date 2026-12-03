@@ -36,7 +36,11 @@
 //!
 //! Note: we do not ask the policy before we sign.  Like for any other
 //! key that the policy rejects, the caller is expected to check that
-//! the key allows signing before it uses the key.
+//! the key allows signing before it uses the key.  What we sign must
+//! satisfy the rules for signatures nevertheless, so the signing
+//! functions refuse a key that violates the key version binding (it
+//! would make v4 signatures), and they choose the hash algorithm
+//! using `signing_hash_algo`.
 
 use sequoia_openpgp as openpgp;
 use openpgp::{
@@ -190,6 +194,31 @@ pub fn check_digest_size(pk_algo: PublicKeyAlgorithm,
             format!("{} signature using {} (RFC 9980, Section {})",
                     pk_algo, hash_algo, section),
             None).into()),
+    }
+}
+
+/// Returns the hash algorithm to make signatures with.
+///
+/// `requested` is the hash algorithm that the caller asked for, and
+/// `pk_algos` are the algorithms of the signing keys.  If `requested`
+/// does not satisfy the minimum digest size of RFC 9980 for one of
+/// them (see [`check_digest_size`]), we use SHA-256 instead, like
+/// RNP does.  Sequoia's signer uses one hash algorithm for all
+/// signatures, so then all signatures use SHA-256.
+///
+/// If no signing key uses one of the signature algorithms of RFC
+/// 9980, this returns `requested`.
+pub fn signing_hash_algo<I>(requested: HashAlgorithm, pk_algos: I)
+                            -> HashAlgorithm
+where
+    I: IntoIterator<Item = PublicKeyAlgorithm>,
+{
+    if pk_algos.into_iter()
+        .all(|pk_algo| check_digest_size(pk_algo, requested).is_ok())
+    {
+        requested
+    } else {
+        HashAlgorithm::SHA256
     }
 }
 
@@ -691,6 +720,54 @@ mod tests {
             assert!(e.contains(&format!(
                 "signature using SHA224 (RFC 9980, Section {})", section)),
                     "{}", e);
+        }
+    }
+
+    /// We sign with the requested hash algorithm unless it violates
+    /// the minimum digest size of RFC 9980 for one of the signing
+    /// keys; then we sign with SHA-256, like RNP.
+    #[test]
+    fn signing_hash() {
+        let sha256 = HashAlgorithm::SHA256;
+        // The hash algorithms with a digest size of at least 256
+        // bits, RFC 9580, Section 9.5, see `digest_size`.
+        let large = [8, 9, 10, 12, 14];
+        let classic = [PublicKeyAlgorithm::RSAEncryptSign,
+                       PublicKeyAlgorithm::EdDSA,
+                       PublicKeyAlgorithm::Ed25519,
+                       PublicKeyAlgorithm::Ed448];
+
+        for hash_algo in 0..=255 {
+            let requested = HashAlgorithm::from(hash_algo);
+            let enough = large.contains(&hash_algo);
+
+            // Without signing keys, and with keys of any other
+            // algorithm, this is what was requested.
+            assert_eq!(signing_hash_algo(requested, []), requested);
+            assert_eq!(signing_hash_algo(requested, classic), requested);
+
+            for pk_algo in 0..=255 {
+                let pk_algo = PublicKeyAlgorithm::from(pk_algo);
+                let rfc9980 = SIGNATURE_ALGORITHMS.iter()
+                    .any(|(a, _)| *a == u8::from(pk_algo));
+                let expected = if rfc9980 && ! enough {
+                    sha256
+                } else {
+                    requested
+                };
+
+                assert_eq!(signing_hash_algo(requested, [pk_algo]),
+                           expected, "{} {}", pk_algo, requested);
+
+                // Next to keys of other algorithms, in any order.
+                let mut algos = classic.to_vec();
+                algos.insert(1, pk_algo);
+                assert_eq!(signing_hash_algo(requested, algos.clone()),
+                           expected, "{:?} {}", algos, requested);
+                algos.reverse();
+                assert_eq!(signing_hash_algo(requested, algos.clone()),
+                           expected, "{:?} {}", algos, requested);
+            }
         }
     }
 
