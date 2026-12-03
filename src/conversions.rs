@@ -137,6 +137,14 @@ impl FromRnpId for PublicKeyAlgorithm {
             "ECDH" =>    Ok(ECDH),
             "EDDSA" =>   Ok(EdDSA),
             "SM2" =>     Err(RNP_ERROR_NOT_SUPPORTED),
+            // RFC 9980, Section 2.1, with RNP's names.
+            "ML-DSA-65+ED25519" => Ok(MLDSA65_Ed25519),
+            "ML-DSA-87+ED448" => Ok(MLDSA87_Ed448),
+            "SLH-DSA-SHAKE-128S" => Ok(SLHDSA128s),
+            "SLH-DSA-SHAKE-128F" => Ok(SLHDSA128f),
+            "SLH-DSA-SHAKE-256S" => Ok(SLHDSA256s),
+            "ML-KEM-768+X25519" => Ok(MLKEM768_X25519),
+            "ML-KEM-1024+X448" => Ok(MLKEM1024_X448),
             _ => {
                 global_warn!("unknown public key algorithm: {:?}", id);
                 Err(RNP_ERROR_BAD_PARAMETERS)
@@ -461,5 +469,53 @@ mod tests {
             assert_eq!(PublicKeyAlgorithm::from(id).to_rnp_id(), name,
                        "algorithm {}", id);
         }
+    }
+
+    /// The names that `rnp_op_generate_create` and
+    /// `rnp_op_generate_subkey_create` accept, ignoring the case like
+    /// RNP.
+    #[test]
+    #[allow(deprecated)]
+    fn public_key_algorithm_from_names() {
+        use PublicKeyAlgorithm::*;
+
+        for (name, algo) in [
+            ("RSA", RSAEncryptSign),
+            ("DSA", DSA),
+            ("ELGAMAL", ElGamalEncrypt),
+            ("ECDSA", ECDSA),
+            ("ECDH", ECDH),
+            ("EDDSA", EdDSA),
+            ("ML-DSA-65+ED25519", MLDSA65_Ed25519),
+            ("ML-DSA-87+ED448", MLDSA87_Ed448),
+            ("SLH-DSA-SHAKE-128s", SLHDSA128s),
+            ("SLH-DSA-SHAKE-128f", SLHDSA128f),
+            ("SLH-DSA-SHAKE-256s", SLHDSA256s),
+            ("ML-KEM-768+X25519", MLKEM768_X25519),
+            ("ML-KEM-1024+X448", MLKEM1024_X448),
+            // RFC 9980's spelling.
+            ("ML-DSA-65+Ed25519", MLDSA65_Ed25519),
+            ("ML-DSA-87+Ed448", MLDSA87_Ed448),
+            ("eddsa", EdDSA),
+        ] {
+            assert_eq!(PublicKeyAlgorithm::from_rnp_id(name).ok(),
+                       Some(algo), "{}", name);
+            // The name we report is one we accept.
+            assert_eq!(PublicKeyAlgorithm::from_rnp_id(algo.to_rnp_id())
+                       .ok(), Some(algo), "{}", algo);
+        }
+
+        // Unchanged: the algorithms of RFC 9580 that RNP's
+        // interface names, and those of the draft that RFC 9980 does
+        // not have.
+        for name in ["X25519", "X448", "ED25519", "ED448",
+                     "ML-KEM-768+ECDH-P384", "ML-DSA-65+ECDSA-P384",
+                     "ML-DSA-65", "ML-KEM-768", "SLH-DSA-SHAKE", "unknown"]
+        {
+            assert_eq!(PublicKeyAlgorithm::from_rnp_id(name).err(),
+                       Some(RNP_ERROR_BAD_PARAMETERS), "{}", name);
+        }
+        assert_eq!(PublicKeyAlgorithm::from_rnp_id("SM2").err(),
+                   Some(RNP_ERROR_NOT_SUPPORTED));
     }
 }
