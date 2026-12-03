@@ -247,7 +247,7 @@ fn rnp_op_sign_add_signature(op: *mut RnpOpSign,
     rnp_return_status!(if let Ok(k) = key.deref().clone().parts_into_secret() {
         op.secret_keys.push(k);
         RNP_SUCCESS
-    } else if (*key.ctx).certs.key_on_agent(&key.fingerprint()) {
+    } else if (*key.ctx).certs.key_on_agent(key.deref()) {
         let cert = key.try_cert().map(|c| c.deref().clone());
         let key = key.deref().clone().parts_into_public();
         op.agent_keys.push((cert, key));

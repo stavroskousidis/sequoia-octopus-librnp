@@ -37,6 +37,7 @@ use openpgp::{
     Cert,
     packet::prelude::*,
     serialize::Serialize,
+    types::PublicKeyAlgorithm,
 };
 
 use crate::{
@@ -50,6 +51,22 @@ use crate::{
 
 /// Controls tracing in this module.
 const TRACE: bool = crate::TRACE;
+
+/// Returns whether gpg-agent may hold the secret key material of a
+/// key of the given algorithm.
+///
+/// The secret key material of keys of the algorithms of RFC 9980
+/// (IDs 30 to 36) lives only in Thunderbird's keyring: such keys are
+/// never offered to gpg-agent, and never reported as being on it.
+/// This does not constrain any other algorithm, known or unknown.
+pub fn gpg_agent_may_hold(algo: PublicKeyAlgorithm) -> bool {
+    use PublicKeyAlgorithm::*;
+
+    ! matches!(algo,
+               MLKEM768_X25519 | MLKEM1024_X448
+               | MLDSA65_Ed25519 | MLDSA87_Ed448
+               | SLHDSA128s | SLHDSA128f | SLHDSA256s)
+}
 
 #[derive(Debug)]
 struct MapEntry<E: std::fmt::Debug> {
@@ -126,6 +143,10 @@ pub struct KeystoreData {
     keys_on_agent: HashSet<Fingerprint>,
     keys_on_agent_last_refresh: SystemTime,
     keys_on_agent_tag: Option<gpg::CacheTag>,
+    // Whether a test has set keys_on_agent itself, in which case gpg
+    // is not asked.
+    #[cfg(test)]
+    keys_on_agent_fixed: bool,
 
     // The last time that the keystore was *possibly* modified.  Each
     // write attempt is a tick.  Unfortunately, this can also result
@@ -158,6 +179,8 @@ impl Default for KeystoreData {
             keys_on_agent: Default::default(),
             keys_on_agent_last_refresh: std::time::UNIX_EPOCH,
             keys_on_agent_tag: None,
+            #[cfg(test)]
+            keys_on_agent_fixed: false,
 
             last_update: AtomicUsize::new(0),
 
@@ -248,11 +271,18 @@ impl Keystore {
     /// Returns whether the key appears to be on the gpg agent.
     ///
     /// This is at most a few seconds out of date.
-    pub fn key_on_agent(&self, key: &Fingerprint) -> bool {
+    ///
+    /// A key that gpg-agent must not be used for (see
+    /// [`gpg_agent_may_hold`]) is never on the agent.
+    pub fn key_on_agent<P, R>(&self, key: &Key<P, R>) -> bool
+    where
+        P: key::KeyParts,
+        R: key::KeyRole,
+    {
         let (key_on_agent, need_refresh)
             = self.data.read().unwrap().key_on_agent(key);
         if need_refresh {
-            self.data.write().unwrap().key_on_agent_hard(key)
+            self.data.write().unwrap().key_on_agent_hard(&key.fingerprint())
         } else {
             key_on_agent
         }
@@ -895,12 +925,31 @@ impl KeystoreData {
         self.gpg_ctx.as_ref()
     }
 
+    /// Sets the keys that are on the agent, for tests.
+    ///
+    /// From then on, gpg is not asked, and the listing does not
+    /// change.
+    #[cfg(test)]
+    pub fn set_keys_on_agent<I>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = Fingerprint>,
+    {
+        self.keys_on_agent = keys.into_iter().collect();
+        self.keys_on_agent_last_refresh = SystemTime::now();
+        self.keys_on_agent_fixed = true;
+    }
+
     /// Returns whether the specified key appears to be on the gpg
     /// agent.
     ///
     /// This always tries to refresh the cache first.
     pub fn key_on_agent_hard(&mut self, key: &Fingerprint) -> bool {
         rnp_function!(KeystoreData::key_on_agent_hard, TRACE);
+
+        #[cfg(test)]
+        if self.keys_on_agent_fixed {
+            return self.keys_on_agent.contains(key);
+        }
 
         self.gpg_ctx();
         if let Some(ctx) = self.gpg_ctx.as_ref() {
@@ -943,8 +992,22 @@ impl KeystoreData {
     ///
     /// The calls are split so that this function doesn't need a write
     /// lock.
-    pub fn key_on_agent(&self, key: &Fingerprint) -> (bool, bool) {
+    ///
+    /// A key that gpg-agent must not be used for (see
+    /// [`gpg_agent_may_hold`]) is never on the agent, and its cache
+    /// entry never needs a refresh.
+    pub fn key_on_agent<P, R>(&self, key: &Key<P, R>) -> (bool, bool)
+    where
+        P: key::KeyParts,
+        R: key::KeyRole,
+    {
         rnp_function!(KeystoreData::key_on_agent, TRACE);
+
+        if ! gpg_agent_may_hold(key.pk_algo()) {
+            t!("{} keys are never on the agent", key.pk_algo());
+            return (false, false);
+        }
+        let key = &key.fingerprint();
 
         let now = SystemTime::now();
         let elapsed = now.duration_since(self.keys_on_agent_last_refresh);
@@ -2410,5 +2473,16 @@ mod tests {
                        k.keys().count());
         }
         Ok(())
+    }
+
+    /// gpg-agent never holds keys of the algorithms of RFC 9980
+    /// (IDs 30 to 36), and nothing changes for any other algorithm.
+    #[test]
+    fn gpg_agent_may_hold_rfc9980() {
+        for id in 0..=u8::MAX {
+            let algo = PublicKeyAlgorithm::from(id);
+            assert_eq!(gpg_agent_may_hold(algo), ! (30..=36).contains(&id),
+                       "{} ({})", algo, id);
+        }
     }
 }

@@ -978,6 +978,40 @@ impl<'a> Helper<'a> {
             true
         }
     }
+
+    /// Returns the PKESKs that gpg-agent may be asked to decrypt,
+    /// each with the certificate and the key it is addressed to.
+    ///
+    /// Anonymous recipients and recipients whose certificate we
+    /// don't have are skipped, and so are keys that gpg-agent must
+    /// not be used for (see [`crate::keystore::gpg_agent_may_hold`]).
+    fn agent_candidates<'p>(&self, pkesks: &'p [PKESK])
+        -> Vec<(&'p PKESK, Cert, Key<PublicParts, UnspecifiedRole>)>
+    {
+        rnp_function!(Helper::agent_candidates, crate::TRACE);
+        pkesks.iter().filter_map(|pkesk| {
+            let keyid = if let Some(r) = pkesk.recipient() {
+                KeyID::from(r)
+            } else {
+                // Skip anonymous recipients.
+                return None;
+            };
+
+            t!("considering PKESK with recipient {}", keyid);
+            if let Some((cert, key)) = self.get_public_key(&keyid) {
+                if crate::keystore::gpg_agent_may_hold(key.pk_algo()) {
+                    Some((pkesk, cert, key))
+                } else {
+                    t!("but gpg-agent is never used for {} keys",
+                       key.pk_algo());
+                    None
+                }
+            } else {
+                t!("but we don't even have that cert!");
+                None
+            }
+        }).collect()
+    }
 }
 
 impl<'a> DecryptionHelper for Helper<'a> {
@@ -1203,49 +1237,37 @@ impl<'a> DecryptionHelper for Helper<'a> {
         }
 
         t!("trying to decrypt PKESKs with gpg-agent");
-        for pkesk in pkesks {
-            let keyid = if let Some(r) = pkesk.recipient() {
-                KeyID::from(r)
-            } else {
-                // Skip anonymous recipients.
-                continue;
-            };
-
-            t!("trying to decrypt PKESK with recipient {}", keyid);
-            if let Some((cert, key)) = self.get_public_key(&keyid) {
-                match gnupg::Context::new() {
-                    Ok(ctx) =>
-                        match sequoia_gpg_agent::KeyPair::new_for_gnupg_context(
-                            &ctx, key.parts_as_public())
-                    {
-                        Ok(mut pair) => {
-                            if let Ok(vcert) = cert.with_policy(
-                                &*self.ctx.policy(), None)
-                            {
-                                pair = pair.with_cert(&vcert);
-                            }
-                            if pkesk.decrypt(&mut pair, algo)
-                                .filter(|(algo, _)|
-                                        Self::pkesk_allowed(pkesk, *algo))
-                                .map(|(algo, session_key)|
-                                     decrypt(algo, &session_key))
-                                .unwrap_or(false)
-                            {
-                                t!("success!");
-                                self.result.pkesk_used = Some(pkesk.clone());
-                                return Ok(Some(cert.clone()));
-                            } else {
-                                t!("failure!");
-                            }
-                        },
-                        Err(e) =>
-                            t!("but gpg-agent failed: {}", e),
+        for (pkesk, cert, key) in self.agent_candidates(pkesks) {
+            match gnupg::Context::new() {
+                Ok(ctx) =>
+                    match sequoia_gpg_agent::KeyPair::new_for_gnupg_context(
+                        &ctx, key.parts_as_public())
+                {
+                    Ok(mut pair) => {
+                        if let Ok(vcert) = cert.with_policy(
+                            &*self.ctx.policy(), None)
+                        {
+                            pair = pair.with_cert(&vcert);
+                        }
+                        if pkesk.decrypt(&mut pair, algo)
+                            .filter(|(algo, _)|
+                                    Self::pkesk_allowed(pkesk, *algo))
+                            .map(|(algo, session_key)|
+                                 decrypt(algo, &session_key))
+                            .unwrap_or(false)
+                        {
+                            t!("success!");
+                            self.result.pkesk_used = Some(pkesk.clone());
+                            return Ok(Some(cert.clone()));
+                        } else {
+                            t!("failure!");
+                        }
                     },
                     Err(e) =>
-                        t!("but creating the GnuPG context failed: {}", e),
-                }
-            } else {
-                t!("but we don't even have that cert!");
+                        t!("but gpg-agent failed: {}", e),
+                },
+                Err(e) =>
+                    t!("but creating the GnuPG context failed: {}", e),
             }
         }
 
@@ -2840,6 +2862,106 @@ mod tests {
         }
         assert_eq!(seipd.len(), 1);
         (pkesks, seipd.pop().unwrap())
+    }
+
+    /// gpg-agent is never asked to decrypt a PKESK addressed to a key
+    /// of the algorithms of RFC 9980.
+    ///
+    /// When we don't have the secret key material ourselves, the
+    /// PKESKs of the messages of Appendix A are not offered to the
+    /// agent, while a PKESK addressed to an X25519 subkey next to them
+    /// is.  That depends only on the algorithm of the key.  But only
+    /// keys of valid certificates are offered at all, so where the
+    /// backend cannot verify the binding signatures of a certificate
+    /// of Appendix A, its key is not offered whatever its algorithm.
+    /// The test asserts which case it is in.
+    #[test]
+    fn rfc9980_not_decrypted_by_gpg_agent() -> openpgp::Result<()> {
+        use crate::testdata::rfc9980::*;
+
+        // A recipient that the agent may be asked about, for
+        // comparison.
+        let (classic, _) =
+            CertBuilder::general_purpose(Some("classic")).generate()?;
+        let classic_message = {
+            let p = &StandardPolicy::new();
+            let recipients = classic.keys().with_policy(p, None)
+                .for_transport_encryption();
+            let mut sink = Vec::new();
+            let message = Message::new(&mut sink);
+            let message =
+                Encryptor::for_recipients(message, recipients).build()?;
+            let mut message = LiteralWriter::new(message).build()?;
+            message.write_all(MESSAGE)?;
+            message.finalize()?;
+            sink
+        };
+        let (classic_pkesks, _) = encryption_packets(&classic_message);
+        assert_eq!(classic_pkesks.len(), 1);
+        let classic_pkesk = &classic_pkesks[0];
+        let classic = classic.strip_secret_key_material();
+
+        let mut found = Vec::new();
+        for m in MESSAGES {
+            let v = m.key();
+            let ctx = ctx_with_certs(&[&v.cert(), &classic]);
+            let (pkesks, _) = encryption_packets(m.message);
+            assert_eq!(pkesks.len(), 1, "{}", m.section);
+            let pkesk = &pkesks[0];
+            assert!((30..=36).contains(&u8::from(pkesk.pk_algo())),
+                    "{}", m.section);
+
+            let mut result = RnpOpVerifyResult::default();
+            let helper = Helper {
+                ctx: unsafe { &mut *ctx },
+                result: &mut result,
+                allow_hidden_recipient: false,
+            };
+
+            // Is the key there to be offered?
+            let keyid = KeyID::from(pkesk.recipient().unwrap());
+            if let Some((cert, key)) = helper.get_public_key(&keyid) {
+                assert_eq!(cert.fingerprint(), v.cert().fingerprint(),
+                           "{}", m.section);
+                assert_eq!(key.fingerprint().to_hex(), v.subkey.fingerprint,
+                           "{}", m.section);
+                found.push(m.section);
+            }
+
+            for pkesks in [
+                vec![pkesk.clone(), classic_pkesk.clone()],
+                vec![classic_pkesk.clone(), pkesk.clone()],
+            ] {
+                let candidates = helper.agent_candidates(&pkesks);
+                assert_eq!(candidates.len(), 1, "{}", m.section);
+                let (offered, cert, key) = &candidates[0];
+                assert_eq!(offered.recipient(), classic_pkesk.recipient(),
+                           "{}", m.section);
+                assert_eq!(cert.fingerprint(), classic.fingerprint(),
+                           "{}", m.section);
+                assert_eq!(key.pk_algo(), classic_pkesk.pk_algo(),
+                           "{}", m.section);
+            }
+
+            drop(helper);
+            rnp_try!(rnp_ffi_destroy(ctx));
+        }
+
+        // Make sure that we test what we mean to test: the key is
+        // found where the backend can verify the binding signatures
+        // made by the primary key.  The primary keys of A.1.1 and
+        // A.2.1 are Ed25519 keys, so this is never nothing.
+        let expected = MESSAGES.iter()
+            .filter(|m| openpgp::types::PublicKeyAlgorithm::from(
+                m.key().primary.algo).is_supported())
+            .map(|m| m.section)
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected, "{}", openpgp::crypto::backend());
+        assert!(["A.1.3", "A.2.3", "A.2.4"].iter().all(|s| found.contains(s)));
+        if backend_has_rfc9980() == Some(true) {
+            assert_eq!(found.len(), MESSAGES.len());
+        }
+        Ok(())
     }
 
     /// Decrypts the encrypted and signed messages of RFC 9980,
