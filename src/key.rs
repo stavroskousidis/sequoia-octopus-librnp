@@ -5709,6 +5709,28 @@ Pnn+We1aTBhaGa86AQ==
             let r = unsafe { rnp_key_handle_destroy(key) };
             assert_eq!(r, RNP_SUCCESS);
         }
+
+        // The protection can be removed through the handles that had
+        // lost the role: the primary key by user ID, the subkeys
+        // through it.
+        let mut unprotected_keys = Vec::new();
+        for (how, fp, key) in every_handle(ctx, &cert, userid) {
+            if how == "userid" || how == "subkey_at" {
+                assert_ne!(unprotect(key, "not bob's password"), RNP_SUCCESS,
+                           "{} {}", how, fp);
+                assert_eq!(unprotect(key, "bob's password"), RNP_SUCCESS,
+                           "{} {}", how, fp);
+                assert_eq!(protection_type(key), "None", "{} {}", how, fp);
+                unprotected_keys.push(fp);
+            }
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+        unprotected_keys.sort();
+        let mut all: Vec<_> = cert.keys().map(|ka| ka.key().fingerprint())
+            .collect();
+        all.sort();
+        assert_eq!(unprotected_keys, all);
         let r = unsafe { rnp_ffi_destroy(ctx) };
         assert_eq!(r, RNP_SUCCESS);
 
@@ -5804,6 +5826,58 @@ Pnn+We1aTBhaGa86AQ==
                 assert_eq!(r, RNP_SUCCESS);
             }
         }
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// Changing the expiration of a password-protected v6 key asks
+    /// for the password once per key that signs, and works with the
+    /// right one.  The primary key is decrypted with its certificate
+    /// given, which is how its role is known there (F155 of the
+    /// project's status).  What the new signatures look like is
+    /// W5c's.
+    #[test]
+    fn v6_set_expiration_protected() -> openpgp::Result<()> {
+        use crate::op_verify::tests::{Passwords, password_cb};
+
+        let userid = "Bob <bob@example.org>";
+        let cert = protect_cheaply(v6_cert(userid), "bob's password");
+        let ctx = new_ctx();
+        let (status, _) = import_keys(
+            ctx, &cert.as_tsk().to_vec()?,
+            RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+        assert_eq!(status, RNP_SUCCESS);
+        let mut passwords = Passwords { password: None, calls: 0 };
+        let r = unsafe {
+            crate::rnp_ffi_set_pass_provider(
+                ctx, password_cb, &mut passwords as *mut _ as *mut c_void)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // A handle made by user ID, and for comparison by
+        // fingerprint.
+        for (key, how) in [(locate_by(ctx, "userid", userid), "userid"),
+                           (locate(ctx, &cert.fingerprint()), "fingerprint")]
+        {
+            assert!(! key.is_null());
+            passwords.password = Some("not bob's password");
+            let r = unsafe { rnp_key_set_expiration(key, 100 * DAY) };
+            assert_ne!(r, RNP_SUCCESS, "{}", how);
+
+            passwords.password = Some("bob's password");
+            passwords.calls = 0;
+            let r = unsafe { rnp_key_set_expiration(key, 200 * DAY) };
+            assert_eq!(r, RNP_SUCCESS, "{}", how);
+            assert_eq!(passwords.calls, 1, "{}", how);
+            let mut expiration = 0;
+            let r = unsafe { rnp_key_get_expiration(key, &mut expiration) };
+            assert_eq!(r, RNP_SUCCESS);
+            assert_eq!(expiration, 200 * DAY, "{}", how);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
         let r = unsafe { rnp_ffi_destroy(ctx) };
         assert_eq!(r, RNP_SUCCESS);
         Ok(())
