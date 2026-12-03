@@ -1012,4 +1012,127 @@ mod tests {
         }
         Ok(())
     }
+
+    /// A password-protected v6 key signs, and decrypts what is
+    /// encrypted to it, when Thunderbird found it by user ID, or a
+    /// subkey through its primary key.
+    ///
+    /// The key material of a v6 key is usually protected using AEAD
+    /// (S2K usage octet 253), and Sequoia decrypts it only if it
+    /// knows whether the key is a primary key or a subkey.  These
+    /// handles had lost that, and the right password was reported as
+    /// a wrong one (F155 of the project's status).
+    #[test]
+    fn protected_v6_key() -> openpgp::Result<()> {
+        use openpgp::cert::{
+            CipherSuite,
+            amalgamation::key::PrimaryKey,
+        };
+        use openpgp::types::KeyFlags;
+        use crate::{
+            rnp_ffi_set_pass_provider,
+            key::rnp_key_get_subkey_at,
+            op_verify::tests::{
+                Passwords,
+                password_cb,
+            },
+            testdata::protection::protect_cheaply,
+        };
+
+        let userid = "Bob <bob@example.org>";
+        let password = "bob's password";
+        let (bob, _) = CertBuilder::new()
+            .set_profile(openpgp::Profile::RFC9580)?
+            .set_cipher_suite(CipherSuite::Cv25519)
+            .set_primary_key_flags(KeyFlags::empty()
+                                   .set_signing().set_certification())
+            .add_userid(userid)
+            .add_signing_subkey()
+            .add_transport_encryption_subkey()
+            .generate()?;
+        let mut packets: Vec<Packet> = Vec::new();
+        for ka in bob.keys().secret() {
+            assert_eq!(ka.key().version(), 6);
+            let key = protect_cheaply(ka.key().clone(), &password.into());
+            packets.push(if ka.primary() {
+                key.role_into_primary().into()
+            } else {
+                key.role_into_subordinate().into()
+            });
+        }
+        let protected = bob.clone().insert_packets(packets)?.0;
+        assert!(protected.keys().secret()
+                .all(|ka| ka.key().secret().is_encrypted()));
+
+        let ctx = ctx_with_certs(&[&protected]);
+        let mut passwords = Passwords { password: Some(password), calls: 0 };
+        rnp_try!(rnp_ffi_set_pass_provider(
+            ctx, password_cb, &mut passwords as *mut _ as *mut c_void));
+
+        let userid_c = std::ffi::CString::new(userid).unwrap();
+        let mut primary: *mut RnpKey = null_mut();
+        rnp_try!(rnp_locate_key(ctx,
+                                b"userid\x00".as_ptr() as *const c_char,
+                                userid_c.as_ptr(),
+                                &mut primary as *mut *mut _));
+        assert!(! primary.is_null());
+        let (index, signing) = bob.keys().subkeys().enumerate()
+            .find(|(_, ka)| ka.key().pk_algo().for_signing()).unwrap();
+        let signing_fp = signing.key().fingerprint();
+        let mut subkey: *mut RnpKey = null_mut();
+        rnp_try!(rnp_key_get_subkey_at(primary, index, &mut subkey));
+        assert_eq!(unsafe { &*subkey }.fingerprint(), signing_fp);
+        let by_fp = locate(ctx, &signing_fp);
+
+        for (how, key) in [("userid", primary), ("subkey_at", subkey),
+                           ("fingerprint", by_fp)]
+        {
+            // The right password, once.
+            passwords.password = Some(password);
+            passwords.calls = 0;
+            let output = sign(ctx, &[key], Mode::Detached, None, None)
+                .expect(how);
+            assert_eq!(passwords.calls, 1, "{}", how);
+            assert_eq!(verify_ffi(ctx, &output, Mode::Detached),
+                       (OK, vec![OK]), "{}", how);
+            let (good, bad) =
+                verify(&output, Mode::Detached, vec![bob.clone()], None)?;
+            assert_eq!((good.len(), bad), (1, 0), "{}", how);
+
+            // A wrong password does not sign.
+            passwords.password = Some("not bob's password");
+            assert!(sign(ctx, &[key], Mode::Detached, None, None).is_err(),
+                    "{}", how);
+        }
+
+        // Encrypted to Bob, and signed by his primary key, which was
+        // found by user ID.  Decrypting it asks for the password of
+        // the encryption subkey.
+        passwords.password = Some(password);
+        let output = sign(ctx, &[primary], Mode::EncryptAndSign, None,
+                          Some(primary)).unwrap();
+        let (good, bad) = verify(&output, Mode::EncryptAndSign,
+                                 vec![bob.clone()], Some(bob.clone()))?;
+        assert_eq!((good.len(), bad), (1, 0));
+
+        passwords.calls = 0;
+        let outcome = execute(ctx, &output, None, None);
+        assert_eq!(outcome.status, OK);
+        assert_eq!(outcome.signatures, vec![OK]);
+        assert_eq!(outcome.output, rfc9980::SIGNED_DATA);
+        assert_eq!(passwords.calls, 1);
+
+        passwords.password = Some("not bob's password");
+        passwords.calls = 0;
+        let outcome = execute(ctx, &output, None, None);
+        assert_ne!(outcome.status, OK);
+        assert!(outcome.output.is_empty());
+        assert!(passwords.calls >= 1);
+
+        for key in [primary, subkey, by_fp] {
+            rnp_try!(rnp_key_handle_destroy(key));
+        }
+        rnp_try!(rnp_ffi_destroy(ctx));
+        Ok(())
+    }
 }
