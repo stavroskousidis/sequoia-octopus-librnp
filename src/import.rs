@@ -175,9 +175,12 @@ fn rnp_import_keys(ctx: *mut RnpContext,
                 // Nothing to do.
             } else {
                 // Appease the borrow checker.
-                if secret {
+                if imported_secret {
                     ctx.insert_key(cert);
                 } else {
+                    // This strips secret key material that Sequoia
+                    // does not understand, which a cert that is not
+                    // a TSK may still have.
                     ctx.insert_cert(cert);
                 }
             }

@@ -4597,6 +4597,246 @@ Pnn+We1aTBhaGa86AQ==
         Ok(())
     }
 
+    /// Returns the cert that `cert_with_unknown_subkey` returns,
+    /// without the subkey using an algorithm that we do not know and
+    /// without secret key material.
+    ///
+    /// This is what must be in the public keyring.
+    fn without_unknown_subkey(cert: &Cert, unknown_fp: &Fingerprint)
+                              -> Cert
+    {
+        let public = cert.clone()
+            .retain_subkeys(|sk| &sk.key().fingerprint() != unknown_fp)
+            .strip_secret_key_material();
+        assert_eq!(public.keys().count(), cert.keys().count() - 1);
+        assert_eq!(public.unknowns().count(), 0);
+        public
+    }
+
+    /// Checks that the public keyring has the cert without the
+    /// secret subkey using an algorithm that we do not know, and
+    /// that the secret keyring is empty.
+    fn check_public_only(ctx: *mut RnpContext, expected: &Cert)
+                         -> openpgp::Result<()>
+    {
+        use openpgp::packet::Tag;
+
+        assert_eq!(key_counts(ctx), (1, 0));
+        let pubring = save_keys(ctx, RNP_LOAD_SAVE_PUBLIC_KEYS);
+        assert!(! has_secret_key_packets(&pubring));
+        assert_eq!(parse_keyring(&pubring)?, &[expected.clone()]);
+        assert_eq!(packet_tags(&pubring), packet_tags(&expected.to_vec()?));
+        assert_eq!(packet_tags(&save_keys(ctx, RNP_LOAD_SAVE_SECRET_KEYS)),
+                   &[Tag::Marker]);
+
+        // And it stays like that when the keyring is loaded again.
+        let ctx = load_keys(&pubring, &[]);
+        assert_eq!(key_counts(ctx), (1, 0));
+        assert_eq!(save_keys(ctx, RNP_LOAD_SAVE_PUBLIC_KEYS), pubring);
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// A secret subkey using an algorithm that we do not know does
+    /// not end up in the public keyring when the cert loses its
+    /// secret key material: if it is imported as public key, if its
+    /// secret key is removed, or if it is loaded as public keyring.
+    #[test]
+    fn unknown_algorithm_secret_subkey_not_in_public_keyring()
+                                                    -> openpgp::Result<()>
+    {
+        use openpgp::packet::Tag;
+
+        let (cert, unknown_fp) = cert_with_unknown_subkey(true)?;
+        let expected = without_unknown_subkey(&cert, &unknown_fp);
+        let tsk = cert.as_tsk().to_vec()?;
+        let parsed = Cert::from_bytes(&tsk)?;
+        assert_eq!(parsed.unknowns().map(|u| u.unknown().tag())
+                   .collect::<Vec<_>>(),
+                   &[Tag::SecretSubkey]);
+
+        // Imported as public key.
+        let ctx = new_ctx();
+        assert_eq!(
+            import_keys(ctx, &tsk, RNP_LOAD_SAVE_PUBLIC_KEYS),
+            (RNP_SUCCESS, vec![("new".into(), "unknown".into(),
+                                cert.fingerprint().to_hex())]));
+        check_public_only(ctx, &expected)?;
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // Imported as secret key, and then only the secret key is
+        // removed.
+        let ctx = new_ctx();
+        assert_eq!(
+            import_keys(ctx, &tsk,
+                        RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS),
+            (RNP_SUCCESS, vec![("new".into(), "new".into(),
+                                cert.fingerprint().to_hex())]));
+        assert_eq!(key_counts(ctx), (0, 1));
+        let key = locate(ctx, &cert.fingerprint());
+        let r = unsafe {
+            rnp_key_remove(key, RNP_KEY_REMOVE_SECRET | RNP_KEY_REMOVE_SUBKEYS)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+        check_public_only(ctx, &expected)?;
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // A secret keyring loaded as public keyring.
+        let ctx = load_keys(&tsk, &[]);
+        check_public_only(ctx, &expected)?;
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // A public keyring that already has the packet, as an
+        // earlier version wrote it, loses it.
+        let mut old_pubring = Vec::new();
+        parsed.clone().strip_secret_key_material().serialize(&mut old_pubring)?;
+        assert!(has_secret_key_packets(&old_pubring));
+        let ctx = load_keys(&old_pubring, &[]);
+        check_public_only(ctx, &expected)?;
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // The same cert, imported as secret key: none of the keys
+        // that we know has secret key material, so it is a public
+        // key.
+        let ctx = new_ctx();
+        assert_eq!(
+            import_keys(ctx, &old_pubring,
+                        RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS),
+            (RNP_SUCCESS, vec![("new".into(), "unknown".into(),
+                                cert.fingerprint().to_hex())]));
+        check_public_only(ctx, &expected)?;
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// If the secret key material of the last subkey that we know
+    /// and that has secret key material is removed, a secret subkey
+    /// using an algorithm that we do not know does not end up in the
+    /// public keyring.  As long as a key that we know has secret key
+    /// material, it stays in the secret keyring.
+    #[test]
+    fn unknown_algorithm_secret_subkey_removed_with_last_subkey()
+                                                    -> openpgp::Result<()>
+    {
+        let (cert, unknown_fp) = cert_with_unknown_subkey(true)?;
+        let expected = without_unknown_subkey(&cert, &unknown_fp);
+        let subkeys = expected.keys().subkeys()
+            .map(|k| k.key().fingerprint())
+            .collect::<Vec<_>>();
+        assert_eq!(subkeys.len(), 2);
+
+        // Only the subkeys have secret key material, the primary key
+        // does not.
+        let mut tsk = Vec::new();
+        Cert::from_bytes(&cert.as_tsk().to_vec()?)?.as_tsk()
+            .set_filter(|k| k.fingerprint() != cert.fingerprint())
+            .serialize(&mut tsk)?;
+        assert_eq!(packet_tags(&tsk)[0], openpgp::packet::Tag::PublicKey);
+
+        let ctx = new_ctx();
+        assert_eq!(
+            import_keys(ctx, &tsk,
+                        RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS),
+            (RNP_SUCCESS, vec![("new".into(), "new".into(),
+                                cert.fingerprint().to_hex())]));
+        assert_eq!(key_counts(ctx), (0, 1));
+
+        let key = locate(ctx, &subkeys[0]);
+        let r = unsafe { rnp_key_remove(key, RNP_KEY_REMOVE_SECRET) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // The other subkey still has secret key material, so it is
+        // all in the secret keyring.
+        assert_eq!(key_counts(ctx), (0, 1));
+        assert!(! has_secret_key_packets(
+            &save_keys(ctx, RNP_LOAD_SAVE_PUBLIC_KEYS)));
+        let secring = save_keys(ctx, RNP_LOAD_SAVE_SECRET_KEYS);
+        let saved = parse_keyring(&secring)?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].unknowns().count(), 1);
+        assert_eq!(saved[0].keys().secret().map(|k| k.key().fingerprint())
+                   .collect::<Vec<_>>(),
+                   &subkeys[1..]);
+
+        let key = locate(ctx, &subkeys[1]);
+        let r = unsafe { rnp_key_remove(key, RNP_KEY_REMOVE_SECRET) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+        check_public_only(ctx, &expected)?;
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// `utils::strip_secret_key_material` strips what
+    /// `Cert::strip_secret_key_material` strips, and in addition the
+    /// secret key packets that Sequoia does not understand with their
+    /// signatures.  Other components that Sequoia does not
+    /// understand are kept with their signatures.
+    #[test]
+    fn strip_secret_key_material_and_unknown_components()
+                                                    -> openpgp::Result<()>
+    {
+        use openpgp::packet::{Tag, Unknown};
+
+        // Without unknown components, it is the same.
+        let (plain, _) = openpgp::cert::CertBuilder::general_purpose(
+            Some("carol")).generate()?;
+        assert_eq!(crate::utils::strip_secret_key_material(plain.clone())?,
+                   plain.clone().strip_secret_key_material());
+        assert!(! crate::utils::has_unknown_secret_keys(&plain));
+
+        let (cert, unknown_fp) = cert_with_unknown_subkey(true)?;
+        let expected = without_unknown_subkey(&cert, &unknown_fp);
+
+        // A packet with a private tag, and a signature that follows
+        // it.
+        let (bob, _) = openpgp::cert::CertBuilder::general_purpose(
+            Some("bob")).generate()?;
+        let bob_sig = Packet::from(bob.userids().next().unwrap()
+                                   .self_signatures().next().unwrap().clone());
+        let mut private = Unknown::new(Tag::Private(61),
+                                       anyhow::anyhow!("private"));
+        private.set_body(vec![1, 2, 3]);
+        let private = Packet::from(private);
+
+        let mut data = cert.as_tsk().to_vec()?;
+        private.serialize(&mut data)?;
+        bob_sig.serialize(&mut data)?;
+        let parsed = Cert::from_bytes(&data)?;
+        assert_eq!(parsed.unknowns().map(|u| u.unknown().tag())
+                   .collect::<Vec<_>>().len(), 2);
+        assert!(crate::utils::has_unknown_secret_keys(&parsed));
+
+        let stripped = crate::utils::strip_secret_key_material(parsed)?;
+        assert!(! stripped.is_tsk());
+        assert!(! crate::utils::has_unknown_secret_keys(&stripped));
+        assert!(! has_secret_key_packets(&stripped.to_vec()?));
+        assert_eq!(stripped.unknowns().map(|u| u.unknown().tag())
+                   .collect::<Vec<_>>(),
+                   &[Tag::Private(61)]);
+        assert_eq!(stripped.unknowns().next().unwrap()
+                   .certifications().count(), 1);
+
+        // Apart from that, it is what we expect.
+        let mut expected_data = expected.to_vec()?;
+        private.serialize(&mut expected_data)?;
+        bob_sig.serialize(&mut expected_data)?;
+        assert_eq!(stripped, Cert::from_bytes(&expected_data)?);
+        Ok(())
+    }
+
     /// Pretends to sign with an algorithm that we do not know.
     ///
     /// What it returns is not a signature of any algorithm, and
