@@ -78,11 +78,11 @@ struct MapEntry<E: std::fmt::Debug> {
 }
 
 impl<E: std::fmt::Debug> MapEntry<E> {
-    pub fn cert(&self) -> RwLockReadGuard<Cert> {
+    pub fn cert(&self) -> RwLockReadGuard<'_, Cert> {
         self.cert.read().unwrap()
     }
 
-    pub fn cert_mut(&self) -> RwLockWriteGuard<Cert> {
+    pub fn cert_mut(&self) -> RwLockWriteGuard<'_, Cert> {
         self.cert.write().unwrap()
     }
 
@@ -260,11 +260,11 @@ impl Keystore {
         Arc::clone(&self.data)
     }
 
-    pub fn read(&self) -> RwLockReadGuard<KeystoreData> {
+    pub fn read(&self) -> RwLockReadGuard<'_, KeystoreData> {
         self.data.read().unwrap()
     }
 
-    pub fn write(&self) -> RwLockWriteGuard<KeystoreData> {
+    pub fn write(&self) -> RwLockWriteGuard<'_, KeystoreData> {
         self.data.write().unwrap()
     }
 
@@ -533,10 +533,7 @@ impl fmt::Debug for KeystoreData {
             writeln!(f, "    {} =>\n      {}",
                      g,
                      v.iter()
-                        .map(|e| {
-                            format!("{}",
-                                    e.fingerprint().to_string())
-                        })
+                        .map(|e| e.fingerprint().to_string())
                         .collect::<Vec<String>>().join(",\n      "))?;
         }
         writeln!(f, "  }}")?;
@@ -566,7 +563,7 @@ impl fmt::Debug for KeystoreData {
                      v.iter()
                         .map(|e| {
                             format!("{} (via {})",
-                                    e.fingerprint().to_string(),
+                                    e.fingerprint(),
                                     e.extra)
                         })
                         .collect::<Vec<String>>().join(",\n      "))?;
@@ -982,7 +979,7 @@ impl KeystoreData {
         // We even set this on error, as we want to throttle them too.
         self.keys_on_agent_last_refresh = SystemTime::now();
 
-        self.keys_on_agent.get(key).is_some()
+        self.keys_on_agent.contains(key)
     }
 
     /// Returns whether the key appears to be on the gpg agent.
@@ -1034,7 +1031,7 @@ impl KeystoreData {
             }
         };
 
-        (self.keys_on_agent.get(key).is_some(), expired)
+        (self.keys_on_agent.contains(key), expired)
     }
 
     /// Returns the number of certificates in the key store.
@@ -1086,14 +1083,14 @@ impl KeystoreData {
     /// Returns a reference to the cert with the given fingerprint, if
     /// any.
     pub fn by_primary_fp(&self, fp: &Fingerprint)
-        -> Option<RwLockReadGuard<Cert>>
+        -> Option<RwLockReadGuard<'_, Cert>>
     {
         self.by_primary_fp.get(fp).map(|e| e.cert())
     }
 
     /// Returns a reference to each cert with the given keyid.
     pub fn by_primary_id(&self, id: &KeyID)
-        -> impl Iterator<Item=RwLockReadGuard<Cert>>
+        -> impl Iterator<Item=RwLockReadGuard<'_, Cert>>
     {
         self.by_primary_id.get(id)
             .unwrap_or(VEC_MAP_ENTRY_EMPTY_REF)
@@ -1104,7 +1101,7 @@ impl KeystoreData {
     /// Returns a reference to each cert for which the primary key has
     /// the given keygrip.
     pub fn by_primary_grip(&self, grip: &Keygrip)
-        -> impl Iterator<Item=RwLockReadGuard<Cert>>
+        -> impl Iterator<Item=RwLockReadGuard<'_, Cert>>
     {
         self.by_primary_grip.get(grip)
             .unwrap_or(VEC_MAP_ENTRY_EMPTY_REF)
@@ -1115,7 +1112,7 @@ impl KeystoreData {
     /// Returns a reference to each cert containing a subkey with the
     /// given fingerprint.
     pub fn by_subkey_fp(&self, fp: &Fingerprint)
-        -> impl Iterator<Item=RwLockReadGuard<Cert>>
+        -> impl Iterator<Item=RwLockReadGuard<'_, Cert>>
     {
         self.by_subkey_fp.get(fp)
             .unwrap_or(VEC_MAP_ENTRY_EMPTY_REF)
@@ -1126,7 +1123,7 @@ impl KeystoreData {
     /// Returns a reference to each cert containing a subkey with the
     /// given keyid, if any.
     pub fn by_subkey_id(&self, id: &KeyID)
-        -> impl Iterator<Item=RwLockReadGuard<Cert>>
+        -> impl Iterator<Item=RwLockReadGuard<'_, Cert>>
     {
         self.by_subkey_id.get(id)
             .unwrap_or(VEC_MAP_ENTRY_EMPTY_REF)
@@ -1140,7 +1137,7 @@ impl KeystoreData {
     /// If a certificate contains a primary key and a subkey with the
     /// same fingerprint, that certificate is returned twice.
     pub fn by_fp(&self, fp: &Fingerprint)
-        -> impl Iterator<Item=RwLockReadGuard<Cert>>
+        -> impl Iterator<Item=RwLockReadGuard<'_, Cert>>
     {
         self.by_primary_fp(fp)
             .into_iter()
@@ -1155,7 +1152,7 @@ impl KeystoreData {
     /// keygrip, then the certificate is returned multiple times, one
     /// for each such subkey.
     pub fn by_subkey_grip(&self, grip: &Keygrip)
-        -> impl Iterator<Item=RwLockReadGuard<Cert>>
+        -> impl Iterator<Item=RwLockReadGuard<'_, Cert>>
     {
         self.by_subkey_grip.get(grip)
             .unwrap_or(VEC_MAP_ENTRY_FPR_EMPTY_REF)
@@ -1164,13 +1161,13 @@ impl KeystoreData {
     }
 
     /// Returns an iterator over all the certs in the key store.
-    pub fn iter(&self) -> impl Iterator<Item = RwLockReadGuard<Cert>> {
+    pub fn iter(&self) -> impl Iterator<Item = RwLockReadGuard<'_, Cert>> {
         self.by_primary_fp.values().map(|e| e.cert())
     }
 
     /// Returns an iterator over the certs in the key store, which are
     /// not marked as external.
-    pub fn to_save(&self) -> impl Iterator<Item = RwLockReadGuard<Cert>> {
+    pub fn to_save(&self) -> impl Iterator<Item = RwLockReadGuard<'_, Cert>> {
         self.by_primary_fp.values().filter_map(|e| {
             if *e.extra() {
                 None
