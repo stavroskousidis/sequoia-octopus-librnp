@@ -338,7 +338,10 @@ impl RnpContext {
 
     /// Inserts a cert into the keystore.
     ///
-    /// This strips any secret key material.
+    /// This strips any secret key material, including secret key
+    /// packets that Sequoia does not understand (see
+    /// [`utils::strip_secret_key_material`]).  If that fails, the
+    /// cert is not inserted.
     ///
     /// # Locking
     ///
@@ -346,12 +349,18 @@ impl RnpContext {
     /// certificate is already present, a write lock on the
     /// certificate's cell.
     pub fn insert_cert(&mut self, cert: Cert) {
-        self.certs.write().insert(cert.strip_secret_key_material());
+        let fp = cert.fingerprint();
+        match utils::strip_secret_key_material(cert) {
+            Ok(cert) => self.certs.write().insert(cert),
+            Err(err) =>
+                log!("sequoia-octopus: Not inserting {}: {}", fp, err),
+        }
     }
 
     /// Inserts a cert from an external source into the keystore.
     ///
-    /// This strips any secret key material.
+    /// This strips any secret key material, like
+    /// [`RnpContext::insert_cert`] does.
     ///
     /// certs from external sources won't be serialized.
     ///
@@ -361,7 +370,12 @@ impl RnpContext {
     /// certificate is already present, a write lock on the
     /// certificate's cell.
     pub fn insert_cert_external(&mut self, cert: Cert) {
-        self.certs.write().insert_external(cert.strip_secret_key_material());
+        let fp = cert.fingerprint();
+        match utils::strip_secret_key_material(cert) {
+            Ok(cert) => self.certs.write().insert_external(cert),
+            Err(err) =>
+                log!("sequoia-octopus: Not inserting {}: {}", fp, err),
+        }
     }
 
     /// Inserts a key into the keystore.
