@@ -375,7 +375,7 @@ impl WoT {
                     Ok(v) => v,
                 };
 
-                for u in cert.userids() {
+                for u in cert.self_signed_userids() {
                     if u.revocation_status().in_effect(reference_time) {
                         t!("Ignoring root {}'s User ID {:?}: revoked.",
                             r.fingerprint(), String::from_utf8_lossy(u.value()));
