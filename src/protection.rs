@@ -81,7 +81,6 @@ mod tests {
         cert::{
             CertBuilder,
             CipherSuite,
-            amalgamation::key::PrimaryKey,
         },
         Profile,
         packet::key::SecretKeyMaterial,
