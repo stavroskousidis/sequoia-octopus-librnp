@@ -857,7 +857,7 @@ fn rnp_get_public_key_count(ctx: *mut RnpContext,
     *count = ks.iter().filter(|cert| {
         if cert.is_tsk() {
             false
-        } else if ks.key_on_agent(&cert.fingerprint()).0 {
+        } else if ks.key_on_agent(cert.primary_key().key()).0 {
             false
         } else {
             true
@@ -889,8 +889,7 @@ fn rnp_get_secret_key_count(ctx: *mut RnpContext,
         if cert.is_tsk() {
             true
         } else {
-            let fpr = &cert.fingerprint();
-            ks.key_on_agent(fpr).0
+            ks.key_on_agent(cert.primary_key().key()).0
         }
     }).count();
     t!("-> {}", *count);
