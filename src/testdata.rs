@@ -852,3 +852,105 @@ pub mod signatures {
         Ok(key)
     }
 }
+
+/// Protection of secret key material.
+pub mod protection {
+    use sequoia_openpgp as openpgp;
+    use openpgp::{
+        crypto::{
+            Password,
+            S2K,
+            mpi::SecretKeyChecksum,
+        },
+        packet::{
+            Key,
+            key::{
+                KeyParts,
+                KeyRole,
+                SecretKeyMaterial,
+                SecretParts,
+            },
+        },
+        types::{
+            AEADAlgorithm,
+            HashAlgorithm,
+            SymmetricAlgorithm,
+        },
+    };
+
+    /// Asserts that the secret key material of the v6 key is
+    /// protected the way answer 11b asks for: using AEAD (S2K usage
+    /// octet 253) with AES-256 and OCB, and the iterated and salted
+    /// S2K (RFC 9580, Sections 3.7.1.3 and 5.5.3).
+    pub fn assert_v6_protection<P, R>(key: &Key<P, R>)
+    where
+        P: KeyParts,
+        R: KeyRole,
+    {
+        assert_eq!(key.version(), 6);
+        let key = key.parts_as_secret().expect("has secret key material");
+        match key.secret() {
+            SecretKeyMaterial::Encrypted(e) => {
+                assert!(matches!(e.s2k(), S2K::Iterated {
+                    hash: HashAlgorithm::SHA256, ..
+                }), "{:?}", e.s2k());
+                assert_eq!(e.algo(), SymmetricAlgorithm::AES256);
+                assert_eq!(e.aead_algo(), Some(AEADAlgorithm::OCB));
+                // With AEAD there is no checksum (RFC 9580,
+                // Section 5.5.3).
+                assert_eq!(e.checksum(), None);
+            },
+            SecretKeyMaterial::Unencrypted(_) =>
+                panic!("{} is not protected", key.fingerprint()),
+        }
+    }
+
+    /// Asserts that the secret key material of the key, which is not
+    /// a v6 key, is protected the way Sequoia 2.5 protects it by
+    /// default, which is how the Octopus protected keys before: the
+    /// iterated and salted S2K with SHA-256, AES-256 in CFB mode, and
+    /// a SHA-1 checksum (S2K usage octet 254), no AEAD.
+    pub fn assert_protected_as_before<P, R>(key: &Key<P, R>)
+    where
+        P: KeyParts,
+        R: KeyRole,
+    {
+        assert!(key.version() < 6);
+        let key = key.parts_as_secret().expect("has secret key material");
+        let e = match key.secret() {
+            SecretKeyMaterial::Encrypted(e) => e,
+            SecretKeyMaterial::Unencrypted(_) =>
+                panic!("{} is not protected", key.fingerprint()),
+        };
+
+        assert_eq!(e.aead_algo(), None);
+        assert!(matches!(e.s2k(), S2K::Iterated {
+            hash: HashAlgorithm::SHA256, ..
+        }), "{:?}", e.s2k());
+        assert_eq!(e.algo(), SymmetricAlgorithm::default());
+        assert_eq!(e.checksum(), Some(SecretKeyChecksum::SHA1));
+    }
+
+    /// Protects the key material with a cheap S2K, so that tests can
+    /// unlock keys many times: iterated and salted with the smallest
+    /// count, using AEAD with AES-256 and OCB for v6 keys, as Sequoia
+    /// does for v4 keys otherwise.
+    pub fn protect_cheaply<P, R>(key: Key<P, R>, password: &Password)
+                                 -> Key<SecretParts, R>
+    where
+        P: KeyParts,
+        R: KeyRole,
+    {
+        let key = key.parts_into_secret().expect("has secret key material");
+        let (key, mut secret) = key.take_secret();
+        let s2k = S2K::new_iterated(HashAlgorithm::SHA256, 1024).unwrap();
+        if key.version() == 6 {
+            secret.encrypt_in_place_with(&key, s2k, SymmetricAlgorithm::AES256,
+                                         Some(AEADAlgorithm::OCB), password)
+        } else {
+            secret.encrypt_in_place_with(&key, s2k, SymmetricAlgorithm::AES256,
+                                         None, password)
+        }.expect("the key has a role");
+        key.add_secret(secret).0
+    }
+}

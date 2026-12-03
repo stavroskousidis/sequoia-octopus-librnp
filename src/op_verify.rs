@@ -1707,14 +1707,14 @@ pub(crate) mod tests {
     }
 
     /// What the password callback is supposed to do.
-    struct Passwords {
+    pub(crate) struct Passwords {
         /// The password to return, if any.
-        password: Option<&'static str>,
+        pub(crate) password: Option<&'static str>,
         /// How often the callback was invoked.
-        calls: usize,
+        pub(crate) calls: usize,
     }
 
-    unsafe extern "C" fn password_cb(_ctx: *mut RnpContext,
+    pub(crate) unsafe extern "C" fn password_cb(_ctx: *mut RnpContext,
                                      cookie: *mut c_void,
                                      _key: *const RnpKey,
                                      _pgp_context: *const c_char,

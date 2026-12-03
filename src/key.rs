@@ -213,6 +213,27 @@ impl RnpKey {
         ctx.certs.read().mark_updated();
         self.cert.as_ref().map(|c| c.write().unwrap())
     }
+
+    /// Sets the key's run-time role from its certificate.
+    ///
+    /// If `cert` is given, it must be the key's certificate, and the
+    /// handle's own reference is not used.  The key's role is needed
+    /// to decrypt and encrypt secret key material that is protected
+    /// using AEAD (see [`crate::protection::with_role`]); handles
+    /// that were made with `role_into_unspecified` have lost it.  If
+    /// the certificate is not known, the key is left as it is.
+    pub(crate) fn restore_role(&mut self, cert: Option<&Cert>) {
+        let fp = self.key.fingerprint();
+        let primary = if let Some(cert) = cert {
+            Some(cert.fingerprint() == fp)
+        } else {
+            self.try_cert().map(|cert| cert.fingerprint() == fp)
+        };
+
+        if let Some(primary) = primary {
+            self.key = crate::protection::with_role(self.key.clone(), primary);
+        }
+    }
 }
 
 impl std::ops::Deref for RnpKey {
@@ -1132,6 +1153,7 @@ fn rnp_key_unlock(key: *mut RnpKey,
         Some(rnp_try!(cstr_to_str(password)).to_string().into())
     };
 
+    key.restore_role(None);
     rnp_return_status!(if let Some(k) = key.key.parts_as_secret().ok() {
         if let Err(e) = (*key.ctx).key_unlock(k.clone(), password) {
             warn!("rnp_key_unlock: {}", e);
@@ -1184,6 +1206,14 @@ fn rnp_key_get_protection_type(key: *mut RnpKey, typ: *mut *const c_char)
             SecretKeyMaterial::Encrypted(e) => {
                 #[allow(deprecated)]
                 match e.s2k() {
+                    // Secret key material protected using AEAD (S2K
+                    // usage octet 253, RFC 9580, Section 5.5.3),
+                    // whatever the S2K, for example Argon2.  This is
+                    // what the RNP that Thunderbird vendors as
+                    // rnp_experimental reports.
+                    s2k if e.aead_algo().is_some()
+                        && ! matches!(s2k, S2K::Private { tag: 101, .. })
+                        => "AEAD-encrypted",
                     S2K::Iterated { .. } => "Encrypted-Hashed",
                     S2K::Salted { .. } => "Encrypted",
                     S2K::Simple { .. } => "Encrypted",
@@ -1233,6 +1263,7 @@ fn rnp_key_protect(rnp_key: *mut RnpKey,
     arg!(iterations);
     let fp = rnp_key.fingerprint();
 
+    rnp_key.restore_role(None);
     let ctx = &mut *rnp_key.ctx;
     let mut key =
         if let Ok(key) = rnp_key.key.clone().parts_into_secret() {
@@ -1255,7 +1286,7 @@ fn rnp_key_protect(rnp_key: *mut RnpKey,
                 .map_err(|_| Error::BadPassword)?;
         }
 
-        let key = key.encrypt_secret(&password.into())?;
+        let key = crate::protection::encrypt_secret(key, &password.into())?;
 
         // Update the copy of the key in this handle.
         rnp_key.key = key.clone().parts_into_unspecified();
@@ -1296,6 +1327,7 @@ fn rnp_key_unprotect(rnp_key: *mut RnpKey,
     t!("password = {:?}",
        if password.is_some() { "Something" } else { "None" });
 
+    rnp_key.restore_role(None);
     let ctx = &mut *rnp_key.ctx;
     let mut key =
         if let Ok(key) = rnp_key.key.clone().parts_into_secret() {
@@ -5505,6 +5537,611 @@ Pnn+We1aTBhaGa86AQ==
             let r = unsafe { rnp_ffi_destroy(ctx) };
             assert_eq!(r, RNP_SUCCESS);
         }
+        Ok(())
+    }
+
+    /// Returns what rnp_key_get_protection_type reports.
+    fn protection_type(key: *mut RnpKey) -> String {
+        let mut typ: *const c_char = std::ptr::null();
+        let r = unsafe { rnp_key_get_protection_type(key, &mut typ) };
+        assert_eq!(r, RNP_SUCCESS);
+        let result = unsafe {
+            std::ffi::CStr::from_ptr(typ).to_str().unwrap().to_string()
+        };
+        unsafe { crate::buffer::rnp_buffer_destroy(typ as *mut _) };
+        result
+    }
+
+    /// Returns what rnp_key_is_protected, rnp_key_have_secret and
+    /// rnp_key_is_locked report.
+    fn protected_secret_locked(key: *mut RnpKey) -> (bool, bool, bool) {
+        let mut protected = false;
+        let r = unsafe { rnp_key_is_protected(key, &mut protected) };
+        assert_eq!(r, RNP_SUCCESS);
+        let mut secret = false;
+        let r = unsafe { rnp_key_have_secret(key, &mut secret) };
+        assert_eq!(r, RNP_SUCCESS);
+        let mut locked = false;
+        let r = unsafe { rnp_key_is_locked(key, &mut locked) };
+        assert_eq!(r, RNP_SUCCESS);
+        (protected, secret, locked)
+    }
+
+    fn unlock(key: *mut RnpKey, password: &str) -> RnpResult {
+        let password = CString::new(password).unwrap();
+        unsafe { rnp_key_unlock(key, password.as_ptr()) }
+    }
+
+    fn protect(key: *mut RnpKey, password: &str) -> RnpResult {
+        let password = CString::new(password).unwrap();
+        // Like Thunderbird: no cipher, mode, hash or iterations.
+        unsafe {
+            rnp_key_protect(key, password.as_ptr(), std::ptr::null(),
+                            std::ptr::null(), std::ptr::null(), 0)
+        }
+    }
+
+    fn unprotect(key: *mut RnpKey, password: &str) -> RnpResult {
+        let password = CString::new(password).unwrap();
+        unsafe { rnp_key_unprotect(key, password.as_ptr()) }
+    }
+
+    /// Returns the key with the fingerprint as it is in the keystore.
+    fn stored_key(ctx: *mut RnpContext, cert: &openpgp::Fingerprint,
+                  key: &openpgp::Fingerprint)
+                  -> Key<openpgp::packet::key::SecretParts, UnspecifiedRole>
+    {
+        let ks = unsafe { &*ctx }.certs.read();
+        let cert = ks.by_primary_fp(cert).unwrap();
+        let ka = cert.keys().key_handle(key.clone()).next().unwrap();
+        ka.key().clone().parts_into_secret().unwrap()
+    }
+
+    /// Every way Thunderbird gets a handle for a key of the
+    /// certificate: by fingerprint, key ID and keygrip, the primary
+    /// key by its user ID, and a subkey through the handle of its
+    /// primary key.  Returns how the handle was found, the key's
+    /// fingerprint, and the handle.
+    fn every_handle(ctx: *mut RnpContext, cert: &Cert, userid: &str)
+                    -> Vec<(&'static str, openpgp::Fingerprint, *mut RnpKey)>
+    {
+        let mut handles = Vec::new();
+        for ka in cert.keys() {
+            let fp = ka.key().fingerprint();
+            let key = locate(ctx, &fp);
+            let grip = get_string(|s| unsafe { rnp_key_get_grip(key, s) })
+                .unwrap();
+            let keyid = format!("{:X}", ka.key().keyid());
+            handles.push(("fingerprint", fp.clone(), key));
+            for (kind, id) in [("keyid", keyid), ("grip", grip)] {
+                let key = locate_by(ctx, kind, &id);
+                assert!(! key.is_null());
+                handles.push((kind, fp.clone(), key));
+            }
+        }
+
+        let primary = locate_by(ctx, "userid", userid);
+        assert!(! primary.is_null());
+        for (i, ka) in cert.keys().subkeys().enumerate() {
+            let mut subkey: *mut RnpKey = std::ptr::null_mut();
+            let r = unsafe { rnp_key_get_subkey_at(primary, i, &mut subkey) };
+            assert_eq!(r, RNP_SUCCESS);
+            handles.push(("subkey_at", ka.key().fingerprint(), subkey));
+        }
+        handles.push(("userid", cert.fingerprint(), primary));
+        handles
+    }
+
+    /// A v6 certificate with a primary key, a signing subkey and an
+    /// encryption subkey, using classic algorithms, so that every
+    /// backend has them.
+    fn v6_cert(userid: &str) -> Cert {
+        openpgp::cert::CertBuilder::new()
+            .set_profile(openpgp::Profile::RFC9580).unwrap()
+            .set_cipher_suite(openpgp::cert::CipherSuite::Cv25519)
+            .add_userid(userid)
+            .add_signing_subkey()
+            .add_transport_encryption_subkey()
+            .generate().unwrap().0
+    }
+
+    /// Replaces every secret key of the certificate with one that is
+    /// protected with the password, cheaply.
+    fn protect_cheaply(cert: Cert, password: &str) -> Cert {
+        use openpgp::cert::amalgamation::key::PrimaryKey;
+        use crate::testdata::protection::protect_cheaply;
+        let password = password.into();
+        let mut packets: Vec<openpgp::Packet> = Vec::new();
+        for ka in cert.keys().secret() {
+            let key = protect_cheaply(ka.key().clone(), &password);
+            packets.push(if ka.primary() {
+                key.role_into_primary().into()
+            } else {
+                key.role_into_subordinate().into()
+            });
+        }
+        cert.insert_packets(packets).unwrap().0
+    }
+
+    /// A password-protected v6 key can be unlocked through every
+    /// handle Thunderbird can get for it.
+    ///
+    /// The key material of a v6 key is usually protected using AEAD
+    /// (S2K usage octet 253), and Sequoia decrypts it only if it
+    /// knows whether the key is a primary key or a subkey.  The
+    /// handles for a primary key found by user ID and for a subkey
+    /// found through its primary key had lost that (F155 of the
+    /// project's status).
+    #[test]
+    fn v6_unlock_every_handle() -> openpgp::Result<()> {
+        let userid = "Bob <bob@example.org>";
+        let unprotected = v6_cert(userid);
+        let cert = protect_cheaply(unprotected.clone(), "bob's password");
+        for ka in cert.keys().secret() {
+            assert!(ka.key().secret().is_encrypted());
+        }
+
+        let ctx = new_ctx();
+        let (status, _) = import_keys(
+            ctx, &cert.as_tsk().to_vec()?,
+            RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+        assert_eq!(status, RNP_SUCCESS);
+
+        let handles = every_handle(ctx, &cert, userid);
+        assert_eq!(handles.len(), 3 * 3 + 2 + 1);
+        for (how, fp, key) in handles {
+            assert_eq!(unsafe { &*key }.fingerprint(), fp, "{}", how);
+            assert_eq!(protection_type(key), "AEAD-encrypted", "{}", how);
+            assert_eq!(protected_secret_locked(key), (true, true, true),
+                       "{} {}", how, fp);
+            assert_ne!(unlock(key, "not bob's password"), RNP_SUCCESS,
+                       "{} {}", how, fp);
+            assert_eq!(protected_secret_locked(key), (true, true, true),
+                       "{} {}", how, fp);
+            assert_eq!(unlock(key, "bob's password"), RNP_SUCCESS,
+                       "{} {}", how, fp);
+            assert_eq!(protected_secret_locked(key), (true, true, false),
+                       "{} {}", how, fp);
+            let r = unsafe { rnp_key_lock(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            assert_eq!(protected_secret_locked(key), (true, true, true),
+                       "{} {}", how, fp);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        // The protection can be removed through the handles that had
+        // lost the role: the primary key by user ID, the subkeys
+        // through it.
+        let mut unprotected_keys = Vec::new();
+        for (how, fp, key) in every_handle(ctx, &cert, userid) {
+            if how == "userid" || how == "subkey_at" {
+                assert_ne!(unprotect(key, "not bob's password"), RNP_SUCCESS,
+                           "{} {}", how, fp);
+                assert_eq!(unprotect(key, "bob's password"), RNP_SUCCESS,
+                           "{} {}", how, fp);
+                assert_eq!(protection_type(key), "None", "{} {}", how, fp);
+                unprotected_keys.push(fp);
+            }
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+        unprotected_keys.sort();
+        let mut all: Vec<_> = cert.keys().map(|ka| ka.key().fingerprint())
+            .collect();
+        all.sort();
+        assert_eq!(unprotected_keys, all);
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // And it can be protected and unprotected through the
+        // handles that had lost the role, and by fingerprint.  (The
+        // S2K is the expensive one here.)
+        let ctx = new_ctx();
+        let (status, _) = import_keys(
+            ctx, &unprotected.as_tsk().to_vec()?,
+            RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+        assert_eq!(status, RNP_SUCCESS);
+        for (how, fp, key) in every_handle(ctx, &unprotected, userid) {
+            if how != "fingerprint" && how != "userid" && how != "subkey_at" {
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+                continue;
+            }
+            assert_eq!(protection_type(key), "None", "{} {}", how, fp);
+            assert_eq!(protect(key, "new password"), RNP_SUCCESS,
+                       "{} {}", how, fp);
+            crate::testdata::protection::assert_v6_protection(
+                &stored_key(ctx, &unprotected.fingerprint(), &fp));
+            assert_eq!(protection_type(key), "AEAD-encrypted",
+                       "{} {}", how, fp);
+            assert_eq!(unprotect(key, "new password"), RNP_SUCCESS,
+                       "{} {}", how, fp);
+            assert_eq!(protection_type(key), "None", "{} {}", how, fp);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// A GnuPG "dummy" key, whose secret key material is elsewhere,
+    /// is reported as before, also with AEAD, like RNP does.
+    #[test]
+    fn protection_type_gnu_dummy() -> openpgp::Result<()> {
+        use openpgp::cert::amalgamation::key::PrimaryKey;
+        use openpgp::crypto::S2K;
+        use openpgp::packet::key::{Encrypted, SecretKeyMaterial};
+        use openpgp::types::{AEADAlgorithm, SymmetricAlgorithm};
+
+        let cert = v6_cert("Bob <bob@example.org>");
+        let ctx = new_ctx();
+        for (aead, mode, expected) in [
+            (false, 1, "GPG-None"), (true, 1, "GPG-None"),
+            (false, 2, "GPG-Smartcard"), (true, 2, "GPG-Smartcard"),
+        ] {
+            let mut packets: Vec<openpgp::Packet> = Vec::new();
+            for ka in cert.keys().secret() {
+                let (key, _) = ka.key().clone().take_secret();
+                let s2k = S2K::Private {
+                    tag: 101,
+                    parameters: Some(vec![mode].into()),
+                };
+                let encrypted = if aead {
+                    Encrypted::new_aead(s2k, SymmetricAlgorithm::AES256,
+                                        AEADAlgorithm::OCB,
+                                        vec![0; 15].into(),
+                                        vec![].into())
+                } else {
+                    Encrypted::new(
+                        s2k, SymmetricAlgorithm::AES256,
+                        Some(openpgp::crypto::mpi::SecretKeyChecksum::SHA1),
+                        vec![].into())
+                };
+                let key = key.add_secret(SecretKeyMaterial::from(encrypted)).0;
+                packets.push(if ka.primary() {
+                    key.role_into_primary().into()
+                } else {
+                    key.role_into_subordinate().into()
+                });
+            }
+            let dummy = cert.clone().insert_packets(packets)?.0;
+            let (status, _) = import_keys(
+                ctx, &dummy.as_tsk().to_vec()?,
+                RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+            assert_eq!(status, RNP_SUCCESS);
+            for ka in dummy.keys() {
+                let fp = ka.key().fingerprint();
+                let stored = stored_key(ctx, &dummy.fingerprint(), &fp);
+                if let SecretKeyMaterial::Encrypted(e) = stored.secret() {
+                    assert_eq!(e.aead_algo().is_some(), aead);
+                } else {
+                    panic!("not a dummy");
+                }
+                let key = locate(ctx, &fp);
+                assert_eq!(protection_type(key), expected,
+                           "aead: {}, mode {}", aead, mode);
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+        }
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// Changing the expiration of a password-protected v6 key asks
+    /// for the password once per key that signs, and works with the
+    /// right one.  The primary key is decrypted with its certificate
+    /// given, which is how its role is known there (F155 of the
+    /// project's status).  What the new signatures look like is
+    /// W5c's.
+    #[test]
+    fn v6_set_expiration_protected() -> openpgp::Result<()> {
+        use crate::op_verify::tests::{Passwords, password_cb};
+
+        let userid = "Bob <bob@example.org>";
+        let cert = protect_cheaply(v6_cert(userid), "bob's password");
+        let ctx = new_ctx();
+        let (status, _) = import_keys(
+            ctx, &cert.as_tsk().to_vec()?,
+            RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+        assert_eq!(status, RNP_SUCCESS);
+        let mut passwords = Passwords { password: None, calls: 0 };
+        let r = unsafe {
+            crate::rnp_ffi_set_pass_provider(
+                ctx, password_cb, &mut passwords as *mut _ as *mut c_void)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // A handle made by user ID, and for comparison by
+        // fingerprint.
+        for (key, how) in [(locate_by(ctx, "userid", userid), "userid"),
+                           (locate(ctx, &cert.fingerprint()), "fingerprint")]
+        {
+            assert!(! key.is_null());
+            passwords.password = Some("not bob's password");
+            let r = unsafe { rnp_key_set_expiration(key, 100 * DAY) };
+            assert_ne!(r, RNP_SUCCESS, "{}", how);
+
+            passwords.password = Some("bob's password");
+            passwords.calls = 0;
+            let r = unsafe { rnp_key_set_expiration(key, 200 * DAY) };
+            assert_eq!(r, RNP_SUCCESS, "{}", how);
+            assert_eq!(passwords.calls, 1, "{}", how);
+            let mut expiration = 0;
+            let r = unsafe { rnp_key_get_expiration(key, &mut expiration) };
+            assert_eq!(r, RNP_SUCCESS);
+            assert_eq!(expiration, 200 * DAY, "{}", how);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// What Thunderbird does with a secret key: it protects it with
+    /// its own password, unlocks it, protects it with another
+    /// password while it is unlocked, and removes the protection.
+    ///
+    /// A v6 key is protected using AEAD with AES-256 and OCB, and the
+    /// iterated and salted S2K (answer 11b); a v4 key as before.
+    #[test]
+    fn protect_like_thunderbird() -> openpgp::Result<()> {
+        use openpgp::cert::amalgamation::key::PrimaryKey;
+        use crate::testdata::protection::{
+            assert_protected_as_before,
+            assert_v6_protection,
+        };
+
+        let v4 = openpgp::cert::CertBuilder::new()
+            .set_cipher_suite(openpgp::cert::CipherSuite::Cv25519)
+            .add_userid("Carol <carol@example.org>")
+            .add_signing_subkey()
+            .add_transport_encryption_subkey()
+            .generate()?.0;
+        let userid = "Bob <bob@example.org>";
+        let v6 = v6_cert(userid);
+        for cert in [&v4, &v6] {
+            for ka in cert.keys() {
+                assert!(! ka.key().clone().parts_into_secret()?
+                        .secret().is_encrypted());
+            }
+        }
+
+        let ctx = new_ctx();
+        for cert in [&v4, &v6] {
+            let (status, _) = import_keys(
+                ctx, &cert.as_tsk().to_vec()?,
+                RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+            assert_eq!(status, RNP_SUCCESS);
+        }
+
+        // The password callback is not called: Thunderbird passes
+        // the passwords.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn no_password(
+            _ctx: *mut RnpContext, cookie: *mut c_void,
+            _key: *const RnpKey, _pgp_context: *const c_char,
+            _buf: *mut c_char, _buf_len: size_t) -> bool
+        {
+            let calls = &*(cookie as *const std::sync::atomic::AtomicUsize);
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        }
+        let r = unsafe {
+            crate::rnp_ffi_set_pass_provider(
+                ctx, no_password, &calls as *const _ as *mut c_void)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+
+        for cert in [&v4, &v6] {
+            for ka in cert.keys() {
+                let fp = ka.key().fingerprint();
+                let key = locate(ctx, &fp);
+                let check = |key: *mut RnpKey| {
+                    let stored = stored_key(ctx, &cert.fingerprint(), &fp);
+                    if stored.version() == 6 {
+                        assert_eq!(protection_type(key), "AEAD-encrypted");
+                        assert_v6_protection(&stored);
+                    } else {
+                        assert_eq!(protection_type(key), "Encrypted-Hashed");
+                        assert_protected_as_before(&stored);
+                    }
+                    // The handle has the new key material too.
+                    assert_eq!(unsafe { &*key }.key.clone()
+                               .parts_into_secret().unwrap().secret(),
+                               stored.secret());
+                };
+
+                assert_eq!(protection_type(key), "None");
+                assert_eq!(protected_secret_locked(key), (false, true, true));
+                assert_eq!(protect(key, "first"), RNP_SUCCESS, "{}", fp);
+                check(key);
+                assert_eq!(protected_secret_locked(key), (true, true, true));
+
+                // Wrong passwords are tried with the primary keys only,
+                // because the S2K is expensive.
+                let primary = ka.primary();
+                if primary {
+                    assert_ne!(unlock(key, "second"), RNP_SUCCESS, "{}", fp);
+                }
+                assert_eq!(unlock(key, "first"), RNP_SUCCESS, "{}", fp);
+                assert_eq!(protected_secret_locked(key), (true, true, false));
+
+                // While the key is unlocked, it is protected with
+                // another password without asking for the old one.
+                assert_eq!(protect(key, "second"), RNP_SUCCESS, "{}", fp);
+                check(key);
+                let r = unsafe { rnp_key_lock(key) };
+                assert_eq!(r, RNP_SUCCESS);
+                if primary {
+                    assert_ne!(unlock(key, "first"), RNP_SUCCESS, "{}", fp);
+                }
+
+                // A new handle sees the same.
+                let other = locate(ctx, &fp);
+                check(other);
+                if primary {
+                    assert_ne!(unprotect(other, "first"), RNP_SUCCESS,
+                               "{}", fp);
+                }
+                assert_eq!(unprotect(other, "second"), RNP_SUCCESS, "{}", fp);
+                assert_eq!(protection_type(other), "None");
+                assert_eq!(protected_secret_locked(other),
+                           (false, true, true));
+                assert!(! stored_key(ctx, &cert.fingerprint(), &fp)
+                        .secret().is_encrypted());
+
+                for k in [key, other] {
+                    let r = unsafe { rnp_key_handle_destroy(k) };
+                    assert_eq!(r, RNP_SUCCESS);
+                }
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// The keys of RFC 9980, Appendix A, can be protected and
+    /// unlocked through the interface, on every backend: protecting
+    /// and unlocking do not use the algorithms.
+    #[test]
+    fn rfc9980_protect() -> openpgp::Result<()> {
+        use crate::testdata::rfc9980;
+        use crate::testdata::protection::{
+            assert_protected_as_before,
+            assert_v6_protection,
+        };
+
+        let ctx = new_ctx();
+        for v in rfc9980::VECTORS {
+            let tsk = Cert::from_bytes(v.tsk)?;
+            let (status, _) = import_keys(
+                ctx, v.tsk,
+                RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+            assert_eq!(status, RNP_SUCCESS, "{}", v.section);
+
+            for ka in tsk.keys() {
+                let fp = ka.key().fingerprint();
+                let key = locate(ctx, &fp);
+                assert_eq!(protection_type(key), "None", "{}", v.section);
+                assert_eq!(protect(key, v.section), RNP_SUCCESS,
+                           "{}", v.section);
+                let stored = stored_key(ctx, &tsk.fingerprint(), &fp);
+                if v.version == 6 {
+                    assert_eq!(protection_type(key), "AEAD-encrypted");
+                    assert_v6_protection(&stored);
+                } else {
+                    // A.2.1: the v4 key, and its ML-KEM-768+X25519
+                    // subkey, are protected as v4 keys were before,
+                    // like in RNP.
+                    assert_eq!(protection_type(key), "Encrypted-Hashed");
+                    assert_protected_as_before(&stored);
+                }
+                assert_eq!(protected_secret_locked(key), (true, true, true));
+                assert_eq!(unlock(key, v.section), RNP_SUCCESS,
+                           "{}", v.section);
+                // What we unlocked is what was imported.
+                assert_eq!(unsafe { &*ctx }.key_unlocked_ref(
+                    &ka.key().clone().parts_into_unspecified()
+                        .role_into_unspecified()).unwrap().secret(),
+                           ka.key().clone().parts_into_secret()?.secret(),
+                           "{}", v.section);
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+        }
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// A key protected using Argon2, which is only used with AEAD
+    /// (RFC 9580, Section 3.7.2.1), is reported as protected, with
+    /// its secret key material, so that Thunderbird sees it.  It used
+    /// to be reported with the protection type "Unknown", which
+    /// Thunderbird takes for no secret key material.
+    #[test]
+    fn argon2_protected_keys() -> openpgp::Result<()> {
+        use openpgp::cert::amalgamation::key::PrimaryKey;
+        use openpgp::crypto::S2K;
+        use openpgp::types::{AEADAlgorithm, SymmetricAlgorithm};
+
+        // RFC 9580, Appendix A.5.  Its Argon2 parameters ask for 2 GiB
+        // of memory, so we do not unlock it here.
+        let a5 = Cert::from_bytes(
+            include_bytes!("../tests/data/rfc9580/A.5.asc"))?;
+        for ka in a5.keys() {
+            match ka.key().clone().parts_into_secret()?.secret() {
+                openpgp::packet::key::SecretKeyMaterial::Encrypted(e) => {
+                    assert!(matches!(e.s2k(), S2K::Argon2 { m: 21, .. }));
+                    assert_eq!(e.aead_algo(), Some(AEADAlgorithm::OCB));
+                },
+                _ => panic!("A.5 is locked"),
+            }
+        }
+
+        // The same kind of protection, with parameters that are cheap.
+        let password = "argon2 password";
+        let userid = "Bob <bob@example.org>";
+        let bob = v6_cert(userid);
+        let mut packets: Vec<openpgp::Packet> = Vec::new();
+        for ka in bob.keys().secret() {
+            let (key, mut secret) = ka.key().clone().take_secret();
+            secret.encrypt_in_place_with(
+                &key, S2K::argon2(1, 1, 10)?, SymmetricAlgorithm::AES256,
+                Some(AEADAlgorithm::OCB), &password.into())?;
+            let key = key.add_secret(secret).0;
+            packets.push(if ka.primary() {
+                key.role_into_primary().into()
+            } else {
+                key.role_into_subordinate().into()
+            });
+        }
+        let bob = bob.insert_packets(packets)?.0;
+
+        let ctx = new_ctx();
+        for cert in [&a5, &bob] {
+            let (status, _) = import_keys(
+                ctx, &cert.as_tsk().to_vec()?,
+                RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+            assert_eq!(status, RNP_SUCCESS);
+            for ka in cert.keys() {
+                let key = locate(ctx, &ka.key().fingerprint());
+                assert_eq!(protection_type(key), "AEAD-encrypted");
+                assert_eq!(protected_secret_locked(key), (true, true, true));
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+        }
+
+        for (how, fp, key) in every_handle(ctx, &bob, userid) {
+            assert_ne!(unlock(key, "wrong"), RNP_SUCCESS, "{} {}", how, fp);
+            assert_eq!(unlock(key, password), RNP_SUCCESS, "{} {}", how, fp);
+            let r = unsafe { rnp_key_lock(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        // Removing the protection works too.
+        for ka in bob.keys() {
+            let key = locate(ctx, &ka.key().fingerprint());
+            assert_eq!(unprotect(key, password), RNP_SUCCESS);
+            assert_eq!(protection_type(key), "None");
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
         Ok(())
     }
 }
