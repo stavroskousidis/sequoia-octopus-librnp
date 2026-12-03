@@ -477,7 +477,7 @@ fn rnp_key_have_secret(key: *const RnpKey,
     // about the OpenPGP state being corrupted, and disable OpenPGP
     // support.
     if ! has_secret && TBProfile::has_encrypted_passphrase_txt() {
-        has_secret = (*(*key).ctx).certs.key_on_agent(&(*key).fingerprint());
+        has_secret = (*(*key).ctx).certs.key_on_agent(&(*key).key);
     }
 
     t!("returning {:?}", has_secret);
@@ -1152,7 +1152,7 @@ fn rnp_key_is_protected(key: *mut RnpKey,
     let key = assert_ptr_mut!(key);
     let result = assert_ptr_mut!(result);
     *result = (key.has_secret() && ! key.has_unencrypted_secret())
-        || (*key.ctx).certs.key_on_agent(&key.fingerprint());
+        || (*key.ctx).certs.key_on_agent(&key.key);
     t!("Key {:X} is {}protected", key.fingerprint(),
        if *result { "" } else { "not " });
     rnp_success!()
@@ -1168,7 +1168,7 @@ fn rnp_key_get_protection_type(key: *mut RnpKey, typ: *mut *const c_char)
     let key = assert_ptr_mut!(key);
     let typ = assert_ptr_mut!(typ);
 
-    let r_typ = if (*(*key).ctx).certs.key_on_agent(&(*key).fingerprint()) {
+    let r_typ = if (*(*key).ctx).certs.key_on_agent(&(*key).key) {
         // The secret key material is available, but we have no idea
         // how it is protected (it's unclear why this is even
         // relevant!).  But, if we don't return something that
@@ -1237,7 +1237,7 @@ fn rnp_key_protect(rnp_key: *mut RnpKey,
     let mut key =
         if let Ok(key) = rnp_key.key.clone().parts_into_secret() {
             key
-        } else if ctx.certs.key_on_agent(&fp) {
+        } else if ctx.certs.key_on_agent(&rnp_key.key) {
             // The secret key material is managed by the gpg-agent, we
             // cannot change the password, nor should we try to.  Just
             // turn this into a NOP.
@@ -1300,7 +1300,7 @@ fn rnp_key_unprotect(rnp_key: *mut RnpKey,
     let mut key =
         if let Ok(key) = rnp_key.key.clone().parts_into_secret() {
             key
-        } else if ctx.certs.key_on_agent(&fp) {
+        } else if ctx.certs.key_on_agent(&rnp_key.key) {
             // The secret key material is managed by the gpg-agent, we
             // cannot change the password, nor should we try to.  Just
             // turn this into a NOP.
@@ -3510,6 +3510,166 @@ Pnn+We1aTBhaGa86AQ==
             let r = unsafe { rnp_ffi_destroy(ctx) };
             assert_eq!(r, RNP_SUCCESS);
         }
+        Ok(())
+    }
+
+    /// Keys of the algorithms of RFC 9980 are never reported as being
+    /// on gpg-agent, and never handed to it for signing, even if the
+    /// agent lists them.  Other keys, here the Ed25519 primary keys
+    /// of Appendix A.1.1 and A.2.1, are reported as before.
+    ///
+    /// This depends only on the algorithm of the key, not on whether
+    /// the backend supports it.
+    ///
+    /// rnp_key_have_secret only asks the agent once Thunderbird's
+    /// profile has its encrypted passphrase file, which the tests
+    /// don't have, so here it reports no secret for any key.
+    #[test]
+    fn rfc9980_not_on_gpg_agent() -> openpgp::Result<()> {
+        use crate::testdata::rfc9980;
+        use crate::op_sign::*;
+        use crate::op_encrypt::*;
+        use crate::{rnp_get_public_key_count, rnp_get_secret_key_count};
+
+        let counts = |ctx: *mut RnpContext| -> (usize, usize) {
+            let mut public: libc::size_t = 0;
+            let mut secret: libc::size_t = 0;
+            let r = unsafe {
+                rnp_get_public_key_count(ctx, &mut public as *mut _)
+            };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe {
+                rnp_get_secret_key_count(ctx, &mut secret as *mut _)
+            };
+            assert_eq!(r, RNP_SUCCESS);
+            (public, secret)
+        };
+
+        let mut seen = std::collections::BTreeSet::new();
+        for v in rfc9980::VECTORS {
+            let cert = v.cert();
+            let ctx = ctx_with_certs(&[&cert]);
+
+            // Nothing on the agent.
+            unsafe { &*ctx }.certs.write().set_keys_on_agent(None);
+            let (public_none, secret_none) = counts(ctx);
+            assert_eq!(secret_none, 0, "{}", v.section);
+
+            // The agent lists every key of the certificate.
+            unsafe { &*ctx }.certs.write().set_keys_on_agent(
+                cert.keys().map(|k| k.key().fingerprint()));
+
+            // Certificates are counted by their primary key.
+            let classic_primary = ! (30..=36).contains(&v.primary.algo);
+            let (public, secret) = counts(ctx);
+            assert_eq!(secret, if classic_primary { 1 } else { 0 },
+                       "{}", v.section);
+            assert_eq!(public, public_none - secret, "{}", v.section);
+
+            for expected in v.keys() {
+                let pq = (30..=36).contains(&expected.algo);
+                seen.insert(expected.algo);
+                let what = format!("{}: {}", v.section, expected.name);
+
+                let key = locate_by(ctx, "fingerprint", expected.fingerprint);
+                assert!(! key.is_null(), "{}", what);
+
+                let mut have_secret = true;
+                let r = unsafe {
+                    rnp_key_have_secret(key, &mut have_secret as *mut _)
+                };
+                assert_eq!(r, RNP_SUCCESS);
+                assert!(! have_secret, "{}", what);
+
+                let mut protected = ! pq;
+                let r = unsafe {
+                    rnp_key_is_protected(key, &mut protected as *mut _)
+                };
+                assert_eq!(r, RNP_SUCCESS);
+                assert_eq!(protected, ! pq, "{}", what);
+
+                assert_eq!(
+                    get_string(|s| unsafe {
+                        rnp_key_get_protection_type(
+                            key, s as *mut *const c_char)
+                    }),
+                    Ok(if pq { "Unknown" } else { "None" }.to_string()),
+                    "{}", what);
+
+                // For keys on the agent, these do nothing.
+                let expected_r = if pq {
+                    RNP_ERROR_NO_SUITABLE_KEY
+                } else {
+                    RNP_SUCCESS
+                };
+                let password = CString::new("password").unwrap();
+                let r = unsafe {
+                    rnp_key_protect(key, password.as_ptr(),
+                                    std::ptr::null(), std::ptr::null(),
+                                    std::ptr::null(), 0)
+                };
+                assert_eq!(r, expected_r, "{}", what);
+                let r = unsafe { rnp_key_unprotect(key, password.as_ptr()) };
+                assert_eq!(r, expected_r, "{}", what);
+
+                // Signing.
+                let mut input: *mut RnpInput = std::ptr::null_mut();
+                let r = unsafe {
+                    rnp_input_from_memory(
+                        &mut input as *mut *mut _,
+                        rfc9980::SIGNED_DATA.as_ptr(),
+                        rfc9980::SIGNED_DATA.len(), false)
+                };
+                assert_eq!(r, RNP_SUCCESS);
+                let mut output: *mut crate::io::RnpOutput =
+                    std::ptr::null_mut();
+                let r = unsafe {
+                    rnp_output_to_memory(&mut output as *mut *mut _, 0)
+                };
+                assert_eq!(r, RNP_SUCCESS);
+
+                let mut op: *mut RnpOpSign = std::ptr::null_mut();
+                let r = unsafe {
+                    rnp_op_sign_detached_create(
+                        &mut op as *mut *mut _, ctx, input, output)
+                };
+                assert_eq!(r, RNP_SUCCESS);
+                let r = unsafe {
+                    rnp_op_sign_add_signature(op, key, std::ptr::null_mut())
+                };
+                assert_eq!(r, expected_r, "{}", what);
+                let r = unsafe { rnp_op_sign_destroy(op) };
+                assert_eq!(r, RNP_SUCCESS);
+
+                let mut op: *mut RnpOpEncrypt = std::ptr::null_mut();
+                let r = unsafe {
+                    rnp_op_encrypt_create(
+                        &mut op as *mut *mut _, ctx, input, output)
+                };
+                assert_eq!(r, RNP_SUCCESS);
+                let r = unsafe {
+                    rnp_op_encrypt_add_signature(
+                        op, key, std::ptr::null_mut())
+                };
+                assert_eq!(r, expected_r, "{}", what);
+                let r = unsafe { rnp_op_encrypt_destroy(op) };
+                assert_eq!(r, RNP_SUCCESS);
+
+                let r = unsafe { rnp_output_destroy(output) };
+                assert_eq!(r, RNP_SUCCESS);
+                let r = unsafe { rnp_input_destroy(input) };
+                assert_eq!(r, RNP_SUCCESS);
+
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        // The seven algorithms, and Ed25519.
+        assert_eq!(seen, [27, 30, 31, 32, 33, 34, 35, 36].into());
         Ok(())
     }
 
