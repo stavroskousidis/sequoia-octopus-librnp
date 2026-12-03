@@ -42,6 +42,7 @@ use openpgp::{
     serialize::Serialize,
     types::{
         HashAlgorithm,
+        PublicKeyAlgorithm,
         ReasonForRevocation,
         RevocationStatus,
     },
@@ -1380,6 +1381,32 @@ fn rnp_key_unprotect(rnp_key: *mut RnpKey,
 }
 
 
+/// Checks that the primary key may make a revocation signature.
+///
+/// Sequoia does not ask the policy when it signs.  A v4 primary key
+/// using one of the signature algorithms of RFC 9980 violates the key
+/// version binding (RFC 9980, Section 3.5), and would make a v4
+/// signature, which RFC 9980 forbids (Sections 5.3.1 and 6.2.1).
+fn check_revoker(version: u8, pk_algo: PublicKeyAlgorithm)
+                 -> openpgp::Result<()>
+{
+    crate::policy::check_key_version_binding(version, pk_algo, true)
+}
+
+/// Returns the hash algorithm to make a revocation signature with.
+///
+/// If the caller asked for a hash algorithm whose digest is too small
+/// for one of the signature algorithms of RFC 9980 (Sections 5.3.1
+/// and 6.2.1), we use SHA-256 instead, like RNP does.  If the caller
+/// asked for none, Sequoia's default is used, which satisfies the
+/// rule.
+fn revocation_hash_algo(requested: Option<HashAlgorithm>,
+                        pk_algo: PublicKeyAlgorithm)
+                        -> Option<HashAlgorithm>
+{
+    requested.map(|h| crate::policy::signing_hash_algo(h, Some(pk_algo)))
+}
+
 #[no_mangle] pub unsafe extern "C"
 fn rnp_key_export_revocation(key: *mut RnpKey,
                              output: *mut RnpOutput,
@@ -1425,6 +1452,12 @@ fn rnp_key_export_revocation(key: *mut RnpKey,
         rnp_return_status!(RNP_ERROR_NOT_IMPLEMENTED);
     }
 
+    if let Err(e) = check_revoker(key.key.version(), key.key.pk_algo()) {
+        warn!("rnp_key_export_revocation: {}", e);
+        rnp_return_status!(RNP_ERROR_NO_SUITABLE_KEY);
+    }
+    let hash = revocation_hash_algo(hash, key.key.pk_algo());
+
     fn f(key: &mut RnpKey, sink: &mut RnpOutput, hash: Option<HashAlgorithm>,
          code: ReasonForRevocation, reason: &[u8])
          -> openpgp::Result<()>
@@ -1454,6 +1487,14 @@ fn rnp_key_export_revocation(key: *mut RnpKey,
             .build(&mut keypair, &*key.cert().expect("it is a primary"),
                    hash)?;
 
+        // A v6 revocation certificate must include the primary key
+        // (RFC 9580, Sections 10.1.2 and 10.1.3).  A v4 one is the
+        // revocation signature alone, as RNP writes it.
+        if key.key.version() == 6 {
+            let primary = key.key.clone().parts_into_public()
+                .role_into_primary();
+            Packet::from(primary).serialize(sink)?;
+        }
         Packet::from(sig).serialize(sink)?;
         Ok(())
     }
@@ -1511,6 +1552,14 @@ fn rnp_key_revoke(key: *mut RnpKey,
                not implemented");
         rnp_return_status!(RNP_ERROR_NOT_IMPLEMENTED);
     }
+
+    // The primary key makes the revocation, also for a subkey.
+    let revoker = cert.primary_key().key();
+    if let Err(e) = check_revoker(revoker.version(), revoker.pk_algo()) {
+        warn!("rnp_key_revoke: {}", e);
+        rnp_return_status!(RNP_ERROR_NO_SUITABLE_KEY);
+    }
+    let hash = revocation_hash_algo(hash, revoker.pk_algo());
 
     fn f(ctx: &mut RnpContext, cert: Cert, key: &mut RnpKey,
          hash: Option<HashAlgorithm>, code: ReasonForRevocation, reason: &[u8])
@@ -6381,6 +6430,641 @@ Pnn+We1aTBhaGa86AQ==
             assert_eq!(r, RNP_SUCCESS);
         }
 
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// Exports a revocation certificate for the key.  Returns the
+    /// status, and what was written.
+    fn export_revocation(key: *mut RnpKey, hash: Option<&str>, code: &str,
+                         reason: &str)
+                         -> (RnpResult, Vec<u8>)
+    {
+        let hash = hash.map(|h| CString::new(h).unwrap());
+        let code = CString::new(code).unwrap();
+        let reason = CString::new(reason).unwrap();
+        let output = output_to_memory();
+        let r = unsafe {
+            rnp_key_export_revocation(
+                key, output, 0,
+                hash.as_ref().map(|h| h.as_ptr()).unwrap_or(std::ptr::null()),
+                code.as_ptr(), reason.as_ptr())
+        };
+        (r, output_into_vec(output))
+    }
+
+    /// Exports a revocation certificate for the key like Thunderbird
+    /// does: armored, with RNP's defaults for the hash algorithm, the
+    /// code, and the reason.
+    fn export_revocation_like_thunderbird(key: *mut RnpKey) -> Vec<u8> {
+        use crate::io::{rnp_output_finish, rnp_output_to_armor};
+
+        let out_final = output_to_memory();
+        let mut out_binary: *mut RnpOutput = std::ptr::null_mut();
+        let r = unsafe {
+            rnp_output_to_armor(out_final, &mut out_binary as *mut *mut _,
+                                b"public key\x00".as_ptr() as *const c_char)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe {
+            rnp_key_export_revocation(key, out_binary, 0, std::ptr::null(),
+                                      std::ptr::null(), std::ptr::null())
+        };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_output_finish(out_binary) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_output_destroy(out_binary) };
+        assert_eq!(r, RNP_SUCCESS);
+        let data = output_into_vec(out_final);
+        assert!(data.starts_with(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"));
+        data
+    }
+
+    /// Revokes the key.
+    fn revoke(key: *mut RnpKey, hash: Option<&str>, code: &str, reason: &str)
+              -> RnpResult
+    {
+        let hash = hash.map(|h| CString::new(h).unwrap());
+        let code = CString::new(code).unwrap();
+        let reason = CString::new(reason).unwrap();
+        unsafe {
+            rnp_key_revoke(
+                key, 0,
+                hash.as_ref().map(|h| h.as_ptr()).unwrap_or(std::ptr::null()),
+                code.as_ptr(), reason.as_ptr())
+        }
+    }
+
+    /// Imports signatures like Thunderbird does.  Returns the status,
+    /// and for every signature the state for the public keyring, the
+    /// state for the secret keyring, and the signer's fingerprint.
+    fn import_signatures(ctx: *mut RnpContext, data: &[u8])
+                         -> (RnpResult, Vec<(String, String, String)>)
+    {
+        use crate::import::rnp_import_signatures;
+
+        let mut input: *mut RnpInput = std::ptr::null_mut();
+        let r = unsafe {
+            rnp_input_from_memory(
+                &mut input as *mut *mut _, data.as_ptr(), data.len(), false)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+        let mut results: *mut c_char = std::ptr::null_mut();
+        let status = unsafe {
+            rnp_import_signatures(ctx, input, 0, &mut results as *mut *mut _)
+        };
+        let r = unsafe { rnp_input_destroy(input) };
+        assert_eq!(r, RNP_SUCCESS);
+        let mut sigs = Vec::new();
+        if status == RNP_SUCCESS {
+            assert!(! results.is_null());
+            let json: serde_json::Value = serde_json::from_str(unsafe {
+                std::ffi::CStr::from_ptr(results).to_str().unwrap()
+            }).unwrap();
+            unsafe { crate::buffer::rnp_buffer_destroy(results as *mut _) };
+            for s in json["sigs"].as_array().unwrap() {
+                sigs.push((s["public"].as_str().unwrap().to_string(),
+                           s["secret"].as_str().unwrap().to_string(),
+                           s["signer fingerprint"].as_str().unwrap()
+                           .to_string()));
+            }
+        } else {
+            assert!(results.is_null());
+        }
+        (status, sigs)
+    }
+
+    /// Returns the packets.
+    fn parse_packets(data: &[u8]) -> Vec<Packet> {
+        openpgp::PacketPile::from_bytes(data).unwrap().into_children()
+            .collect()
+    }
+
+    /// Returns the revocation signatures of the key in the context's
+    /// keystore.
+    fn stored_revocations(ctx: *mut RnpContext, cert: &openpgp::Fingerprint,
+                          key: &openpgp::Fingerprint)
+                          -> Vec<Signature>
+    {
+        let ks = unsafe { &*ctx }.certs.read();
+        let cert = ks.by_primary_fp(cert).unwrap();
+        let ka = cert.keys().key_handle(key.clone()).next().unwrap();
+        ka.self_revocations().cloned().collect()
+    }
+
+    /// Checks that the key's revocation signature is valid and has
+    /// the code and the reason.
+    fn assert_revoked(key: *mut RnpKey, code: &str, reason: &[u8]) {
+        use crate::signature::{
+            rnp_signature_handle_destroy,
+            rnp_signature_is_valid,
+        };
+
+        assert!(is_revoked(key));
+        let sig = revocation_signature(key);
+        assert!(! sig.is_null());
+        assert_eq!(get_revocation_reason(sig), (code.to_string(),
+                                                reason.to_vec()));
+        let r = unsafe { rnp_signature_is_valid(sig, 0) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_signature_handle_destroy(sig) };
+        assert_eq!(r, RNP_SUCCESS);
+    }
+
+    /// The rules for the primary key and the hash algorithm of a
+    /// revocation signature.
+    #[test]
+    fn revocation_rules() {
+        use PublicKeyAlgorithm::*;
+        use crate::testdata::key_version_binding::ALGORITHMS;
+
+        // RFC 9980, Section 3.5: only v6 keys may make signatures
+        // using the signature algorithms of RFC 9980.  The ML-KEM
+        // composites cannot make revocations, but they are not
+        // allowed as v4 primary keys either.
+        for algo in ALGORITHMS {
+            assert!(check_revoker(6, algo).is_ok(), "{}", algo);
+            assert!(check_revoker(4, algo).is_err(), "{}", algo);
+        }
+        #[allow(deprecated)]
+        for algo in [EdDSA, Ed25519, Ed448, RSAEncryptSign, DSA, ECDSA,
+                     Unknown(37), Unknown(100)]
+        {
+            assert!(check_revoker(4, algo).is_ok(), "{}", algo);
+            assert!(check_revoker(6, algo).is_ok(), "{}", algo);
+        }
+
+        // RFC 9980, Sections 5.3.1 and 6.2.1: at least 256 bits.
+        for algo in [MLDSA65_Ed25519, MLDSA87_Ed448,
+                     SLHDSA128s, SLHDSA128f, SLHDSA256s]
+        {
+            assert_eq!(revocation_hash_algo(None, algo), None);
+            #[allow(deprecated)]
+            for (requested, used) in [
+                (HashAlgorithm::MD5, HashAlgorithm::SHA256),
+                (HashAlgorithm::SHA1, HashAlgorithm::SHA256),
+                (HashAlgorithm::RipeMD, HashAlgorithm::SHA256),
+                (HashAlgorithm::SHA224, HashAlgorithm::SHA256),
+                (HashAlgorithm::SHA256, HashAlgorithm::SHA256),
+                (HashAlgorithm::SHA384, HashAlgorithm::SHA384),
+                (HashAlgorithm::SHA512, HashAlgorithm::SHA512),
+                (HashAlgorithm::SHA3_256, HashAlgorithm::SHA3_256),
+                (HashAlgorithm::SHA3_512, HashAlgorithm::SHA3_512),
+            ] {
+                assert_eq!(revocation_hash_algo(Some(requested), algo),
+                           Some(used), "{} {}", algo, requested);
+            }
+        }
+
+        // Other algorithms get what the caller asked for, as before.
+        #[allow(deprecated)]
+        for algo in [EdDSA, Ed25519, RSAEncryptSign, DSA,
+                     MLKEM768_X25519, MLKEM1024_X448, Unknown(37)]
+        {
+            assert_eq!(revocation_hash_algo(None, algo), None);
+            for h in [HashAlgorithm::SHA1, HashAlgorithm::SHA224,
+                      HashAlgorithm::SHA512]
+            {
+                assert_eq!(revocation_hash_algo(Some(h), algo), Some(h),
+                           "{} {}", algo, h);
+            }
+        }
+    }
+
+    /// A revocation certificate of a v6 key includes the primary key
+    /// (RFC 9580, Sections 10.1.2 and 10.1.3), and Thunderbird can
+    /// import what it exports, with either of the functions it uses.
+    /// A revocation certificate without the primary key, as RNP
+    /// writes it, can still be imported.
+    ///
+    /// The key uses classic algorithms, so that every backend has
+    /// them.
+    #[test]
+    fn v6_revocation_certificate() -> openpgp::Result<()> {
+        use openpgp::packet::Tag;
+
+        let userid = "Bob <bob@example.org>";
+        let cert = v6_cert(userid);
+        let primary = cert.primary_key().key().clone().parts_into_public();
+        let ctx = ctx_with_tsk(&cert)?;
+        let key = locate(ctx, &cert.fingerprint());
+
+        let (r, data) = export_revocation(key, None, "superseded",
+                                          "I have a new key");
+        assert_eq!(r, RNP_SUCCESS);
+        let packets = parse_packets(&data);
+        assert_eq!(packets.iter().map(|p| p.tag()).collect::<Vec<_>>(),
+                   vec![Tag::PublicKey, Tag::Signature]);
+        match &packets[0] {
+            Packet::PublicKey(k) => {
+                assert_eq!(k, &primary);
+                assert!(! k.has_secret());
+            },
+            p => panic!("expected the primary key, got {:?}", p),
+        }
+        let sig = match &packets[1] {
+            Packet::Signature(sig) => sig.clone(),
+            p => panic!("expected a signature, got {:?}", p),
+        };
+        assert_eq!(sig.version(), 6);
+        assert_eq!(sig.typ(), openpgp::types::SignatureType::KeyRevocation);
+        assert_eq!(sig.hash_algo(), HashAlgorithm::SHA512);
+        sig.clone().verify_primary_key_revocation(&primary, &primary)?;
+        // Exporting does not revoke the key.
+        assert!(! is_revoked(key));
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        let armored = export_revocation_like_thunderbird(
+            locate(ctx, &cert.fingerprint()));
+        assert_eq!(parse_packets(&armored).iter().map(|p| p.tag())
+                   .collect::<Vec<_>>(),
+                   vec![Tag::PublicKey, Tag::Signature]);
+
+        let public = cert.clone().strip_secret_key_material();
+        let sig_only = Packet::from(sig).to_vec()?;
+        for (how, data) in [("rnp_import_signatures, binary", &data),
+                            ("rnp_import_signatures, armored", &armored),
+                            ("rnp_import_signatures, signature only",
+                             &sig_only)]
+        {
+            let ctx = ctx_with_certs(&[&public]);
+            let (r, sigs) = import_signatures(ctx, data);
+            assert_eq!(r, RNP_SUCCESS, "{}", how);
+            assert_eq!(sigs, vec![("new".to_string(),
+                                   "unknown key".to_string(),
+                                   cert.fingerprint().to_hex())],
+                       "{}", how);
+            let key = locate(ctx, &cert.fingerprint());
+            if how.ends_with("armored") {
+                assert_revoked(key, "no", b"");
+            } else {
+                assert_revoked(key, "superseded", b"I have a new key");
+            }
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        // Importing it as a key block.
+        let ctx2 = ctx_with_certs(&[&public]);
+        let (r, _) = import_keys(ctx2, &armored, RNP_LOAD_SAVE_PUBLIC_KEYS);
+        assert_eq!(r, RNP_SUCCESS);
+        let key = locate(ctx2, &cert.fingerprint());
+        assert_revoked(key, "no", b"");
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_ffi_destroy(ctx2) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        // A primary key packet is the only other packet that is
+        // accepted, and only a v6 one.
+        let v4 = openpgp::cert::CertBuilder::new().add_userid("alice")
+            .generate()?.0;
+        let v4_key = Packet::from(v4.primary_key().key().clone()
+                                  .parts_into_public()).to_vec()?;
+        let subkey = Packet::from(cert.keys().subkeys().next().unwrap().key()
+                                  .clone().parts_into_public()).to_vec()?;
+        let userid = Packet::from(UserID::from(userid)).to_vec()?;
+        for (how, prefix) in [("v4 primary key", &v4_key),
+                              ("subkey", &subkey),
+                              ("user ID", &userid)]
+        {
+            let ctx = ctx_with_certs(&[&public]);
+            let mut bad = prefix.clone();
+            bad.extend_from_slice(&sig_only);
+            let (r, _) = import_signatures(ctx, &bad);
+            assert_eq!(r, RNP_ERROR_GENERIC, "{}", how);
+            let key = locate(ctx, &cert.fingerprint());
+            assert!(! is_revoked(key), "{}", how);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// A revocation certificate of a v4 key is the signature alone,
+    /// and the hash algorithm is the one the caller asked for, as
+    /// before.
+    #[test]
+    fn v4_revocation_certificate() -> openpgp::Result<()> {
+        use openpgp::packet::Tag;
+
+        let cert = openpgp::cert::CertBuilder::new()
+            .set_cipher_suite(openpgp::cert::CipherSuite::Cv25519)
+            .add_userid("alice")
+            .add_transport_encryption_subkey()
+            .generate()?.0;
+        let ctx = ctx_with_tsk(&cert)?;
+        let key = locate(ctx, &cert.fingerprint());
+        for (hash, used) in [(None, HashAlgorithm::SHA512),
+                             (Some("SHA224"), HashAlgorithm::SHA224),
+                             (Some("SHA256"), HashAlgorithm::SHA256)]
+        {
+            let (r, data) = export_revocation(key, hash, "retired", "");
+            assert_eq!(r, RNP_SUCCESS);
+            let packets = parse_packets(&data);
+            assert_eq!(packets.iter().map(|p| p.tag()).collect::<Vec<_>>(),
+                       vec![Tag::Signature]);
+            match &packets[0] {
+                Packet::Signature(sig) => {
+                    assert_eq!(sig.version(), 4);
+                    assert_eq!(sig.hash_algo(), used);
+                },
+                p => panic!("expected a signature, got {:?}", p),
+            }
+        }
+
+        // Revoking the subkey.
+        let subkey = cert.keys().subkeys().next().unwrap().key()
+            .fingerprint();
+        let sk = locate(ctx, &subkey);
+        assert_eq!(revoke(sk, Some("SHA224"), "retired", ""), RNP_SUCCESS);
+        assert!(is_revoked(sk));
+        let revs = stored_revocations(ctx, &cert.fingerprint(), &subkey);
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].version(), 4);
+        assert_eq!(revs[0].hash_algo(), HashAlgorithm::SHA224);
+        let r = unsafe { rnp_key_handle_destroy(sk) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// Revoking the keys of RFC 9980, Appendix A, and their subkeys.
+    ///
+    /// The revocations are made by the primary key, have its version,
+    /// and use a hash algorithm with a digest of at least 256 bits if
+    /// it uses one of the signature algorithms of RFC 9980 (Sections
+    /// 5.3.1 and 6.2.1); they satisfy our own policy.
+    #[test]
+    fn rfc9980_revoke() -> openpgp::Result<()> {
+        use openpgp::packet::Tag;
+        use crate::testdata::{
+            rfc9980::VECTORS,
+            signatures::{can_sign_using, expected_signers},
+        };
+
+        let mut tested = Vec::new();
+        for v in VECTORS {
+            let cert = Cert::from_bytes(v.tsk)?;
+            let primary = cert.primary_key().key().clone()
+                .parts_into_public();
+            let algo = primary.pk_algo();
+            if ! can_sign_using(algo) {
+                eprintln!("{}: cannot sign using {}", v.section, algo);
+                continue;
+            }
+            let pq = u8::from(algo) >= 30;
+            let version = primary.version();
+            let public = cert.clone().strip_secret_key_material();
+            let ctx = ctx_with_tsk(&cert)?;
+            let key = locate(ctx, &cert.fingerprint());
+
+            // Exporting a revocation certificate.
+            for hash in [None, Some("SHA1"), Some("SHA224"), Some("SHA384")] {
+                let used = match hash {
+                    None => HashAlgorithm::SHA512,
+                    Some("SHA384") => HashAlgorithm::SHA384,
+                    Some(_) if pq => HashAlgorithm::SHA256,
+                    Some("SHA1") => HashAlgorithm::SHA1,
+                    Some(_) => HashAlgorithm::SHA224,
+                };
+                if version == 6 && used == HashAlgorithm::SHA1 {
+                    // Not a question of RFC 9980.
+                    continue;
+                }
+                let what = format!("{} {:?}", v.section, hash);
+                let (r, data) = export_revocation(key, hash, "compromised",
+                                                  "lost it");
+                assert_eq!(r, RNP_SUCCESS, "{}", what);
+                let packets = parse_packets(&data);
+                let sig = match &packets[..] {
+                    [Packet::PublicKey(k), Packet::Signature(sig)]
+                        if version == 6 =>
+                    {
+                        assert_eq!(k, &primary, "{}", what);
+                        sig.clone()
+                    },
+                    [Packet::Signature(sig)] if version == 4 => sig.clone(),
+                    p => panic!("{}: unexpected packets {:?}", what,
+                                p.iter().map(|p| p.tag())
+                                .collect::<Vec<Tag>>()),
+                };
+                assert_eq!(sig.version(), version, "{}", what);
+                assert_eq!(sig.pk_algo(), algo, "{}", what);
+                assert_eq!(sig.hash_algo(), used, "{}", what);
+                crate::policy::check_signature(&sig)?;
+                sig.clone().verify_primary_key_revocation(&primary, &primary)?;
+
+                // Thunderbird can import it.
+                if hash.is_none() {
+                    let ctx2 = ctx_with_certs(&[&public]);
+                    let (r, sigs) = import_signatures(ctx2, &data);
+                    assert_eq!(r, RNP_SUCCESS, "{}", what);
+                    assert_eq!(sigs.len(), 1, "{}", what);
+                    assert_eq!(sigs[0].0, "new", "{}", what);
+                    let key2 = locate(ctx2, &cert.fingerprint());
+                    assert_revoked(key2, "compromised", b"lost it");
+                    let r = unsafe { rnp_key_handle_destroy(key2) };
+                    assert_eq!(r, RNP_SUCCESS);
+                    let r = unsafe { rnp_ffi_destroy(ctx2) };
+                    assert_eq!(r, RNP_SUCCESS);
+                }
+            }
+
+            // Revoking the subkey, then the primary key.
+            let subkey = cert.keys().subkeys().next().unwrap().key()
+                .fingerprint();
+            for (fp, hash) in [(&subkey, Some("SHA224")),
+                               (&cert.fingerprint(), None)]
+            {
+                let what = format!("{} {} {:?}", v.section, fp, hash);
+                let k = locate(ctx, fp);
+                assert!(! is_revoked(k), "{}", what);
+                assert_eq!(revoke(k, hash, "retired", "done"), RNP_SUCCESS,
+                           "{}", what);
+                let revs = stored_revocations(ctx, &cert.fingerprint(), fp);
+                assert_eq!(revs.len(), 1, "{}", what);
+                let sig = &revs[0];
+                assert_eq!(sig.version(), version, "{}", what);
+                assert_eq!(sig.pk_algo(), algo, "{}", what);
+                assert_eq!(sig.hash_algo(), match hash {
+                    None => HashAlgorithm::SHA512,
+                    Some(_) if pq => HashAlgorithm::SHA256,
+                    Some(_) => HashAlgorithm::SHA224,
+                }, "{}", what);
+                crate::policy::check_signature(sig)?;
+                if fp == &subkey {
+                    // Whether a subkey that the backend cannot use is
+                    // reported as revoked is not a question here.
+                    if cert.keys().subkeys().next().unwrap().key().pk_algo()
+                        .is_supported()
+                    {
+                        assert_revoked(k, "retired", b"done");
+                    }
+                } else {
+                    assert_revoked(k, "retired", b"done");
+                }
+                let r = unsafe { rnp_key_handle_destroy(k) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+            tested.push(u8::from(algo));
+        }
+
+        // Make sure that we tested what we meant to test.  A.1.1 and
+        // A.2.1 have Ed25519 primary keys.
+        eprintln!("revoked with: {:?}", tested);
+        assert_eq!(tested.iter().filter(|a| **a == 27).count(), 2);
+        if let Some(mut expected) = expected_signers() {
+            expected.dedup();
+            tested.dedup();
+            assert_eq!(tested, expected);
+        }
+        Ok(())
+    }
+
+    /// A v4 primary key using one of the signature algorithms of RFC
+    /// 9980 violates the key version binding (Section 3.5).  It does
+    /// not make revocations: they would be v4 signatures, which RFC
+    /// 9980 forbids (Sections 5.3.1 and 6.2.1).
+    #[test]
+    fn rfc9980_revoke_v4_key() -> openpgp::Result<()> {
+        use crate::testdata::{
+            key_version_binding::{
+                FAST_SIGNATURE_ALGORITHMS,
+                v4_cert_with_primary_key,
+            },
+            rfc9980::backend_has_rfc9980,
+        };
+
+        let mut tested = 0;
+        for algo in FAST_SIGNATURE_ALGORITHMS {
+            if ! algo.is_supported() {
+                continue;
+            }
+            let cert = v4_cert_with_primary_key(algo)?;
+
+            // Sequoia would make the signature.
+            let mut signer = cert.primary_key().key().clone()
+                .parts_into_secret()?.into_keypair()?;
+            let sig = CertRevocationBuilder::new()
+                .set_reason_for_revocation(ReasonForRevocation::Unspecified,
+                                           b"")?
+                .build(&mut signer, &cert, None)?;
+            assert_eq!(sig.version(), 4);
+            assert_eq!(sig.pk_algo(), algo);
+
+            let ctx = ctx_with_tsk(&cert)?;
+            let key = locate(ctx, &cert.fingerprint());
+            let (r, data) = export_revocation(key, None, "no", "");
+            assert_eq!(r, RNP_ERROR_NO_SUITABLE_KEY, "{}", algo);
+            assert!(data.is_empty(), "{}", algo);
+            assert_eq!(revoke(key, None, "no", ""),
+                       RNP_ERROR_NO_SUITABLE_KEY, "{}", algo);
+            assert!(stored_revocations(ctx, &cert.fingerprint(),
+                                       &cert.fingerprint()).is_empty(),
+                    "{}", algo);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+            tested += 1;
+        }
+
+        // Make sure that we tested what we meant to test.
+        match backend_has_rfc9980() {
+            Some(true) => assert_eq!(tested, FAST_SIGNATURE_ALGORITHMS.len()),
+            Some(false) => assert_eq!(tested, 0),
+            None => (),
+        }
+        Ok(())
+    }
+
+    /// A password-protected v6 key makes revocations through every
+    /// handle Thunderbird can get for it, and asks for the password
+    /// once.
+    #[test]
+    fn v6_revoke_protected() -> openpgp::Result<()> {
+        use crate::op_verify::tests::{Passwords, password_cb};
+
+        let userid = "Bob <bob@example.org>";
+        let cert = protect_cheaply(v6_cert(userid), "bob's password");
+        let ctx = new_ctx();
+        let (status, _) = import_keys(
+            ctx, &cert.as_tsk().to_vec()?,
+            RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+        assert_eq!(status, RNP_SUCCESS);
+        let mut passwords = Passwords { password: None, calls: 0 };
+        let r = unsafe {
+            crate::rnp_ffi_set_pass_provider(
+                ctx, password_cb, &mut passwords as *mut _ as *mut c_void)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+
+        let handles = every_handle(ctx, &cert, userid);
+        // The primary key's handles: exporting a revocation
+        // certificate.
+        for (how, fp, key) in handles.iter() {
+            if fp != &cert.fingerprint() {
+                continue;
+            }
+            passwords.password = Some("not bob's password");
+            let (r, _) = export_revocation(*key, None, "no", "");
+            assert_ne!(r, RNP_SUCCESS, "{}", how);
+
+            passwords.password = Some("bob's password");
+            passwords.calls = 0;
+            let (r, data) = export_revocation(*key, None, "no", "");
+            assert_eq!(r, RNP_SUCCESS, "{}", how);
+            assert_eq!(passwords.calls, 1, "{}", how);
+            assert_eq!(parse_packets(&data).len(), 2, "{}", how);
+        }
+
+        // The subkeys' handles through their primary key: revoking.
+        for (how, fp, key) in handles.iter() {
+            if *how != "subkey_at" {
+                continue;
+            }
+            passwords.password = Some("not bob's password");
+            assert_ne!(revoke(*key, None, "no", ""), RNP_SUCCESS, "{}", how);
+            assert!(! is_revoked(*key), "{} {}", how, fp);
+
+            passwords.password = Some("bob's password");
+            passwords.calls = 0;
+            assert_eq!(revoke(*key, None, "no", ""), RNP_SUCCESS, "{}", how);
+            assert_eq!(passwords.calls, 1, "{}", how);
+            assert!(is_revoked(*key), "{} {}", how, fp);
+        }
+
+        // And the primary key by user ID, with the right password.
+        let (_, _, key) = handles.iter().find(|(how, _, _)| *how == "userid")
+            .unwrap();
+        passwords.calls = 0;
+        assert_eq!(revoke(*key, None, "no", ""), RNP_SUCCESS);
+        assert_eq!(passwords.calls, 1);
+        assert!(is_revoked(*key));
+
+        for (_, _, key) in handles {
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
         let r = unsafe { rnp_ffi_destroy(ctx) };
         assert_eq!(r, RNP_SUCCESS);
         Ok(())

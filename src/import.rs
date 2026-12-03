@@ -251,6 +251,12 @@ pub unsafe extern "C" fn rnp_import_signatures(
                     Packet::Marker(_) => {
                         // ignore Marker packets
                     }
+                    Packet::PublicKey(key) if key.version() == 6 => {
+                        // A v6 revocation certificate includes the
+                        // primary key (RFC 9580, Sections 10.1.2 and
+                        // 10.1.3).  The signatures are matched with
+                        // the keys we have, so ignore it.
+                    }
                     Packet::Unknown(unknown) => {
                         if unknown.tag() == openpgp::packet::Tag::Signature {
                             t!("Found unknown signature packet {:?}", unknown);
