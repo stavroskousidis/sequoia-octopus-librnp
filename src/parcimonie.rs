@@ -354,7 +354,15 @@ impl<P: Policy + 'static> ParcimonieServer<P> {
 
                 let certs = certs.into_values()
                     .filter_map(|cert| {
-                        let cert = cert.strip_secret_key_material();
+                        let cert = match crate::utils
+                            ::strip_secret_key_material(cert)
+                        {
+                            Ok(cert) => cert,
+                            Err(e) => {
+                                t!("Stripping secret key material: {}", e);
+                                return None;
+                            }
+                        };
 
                         // Merge the update into the existing key
                         // material, if any.

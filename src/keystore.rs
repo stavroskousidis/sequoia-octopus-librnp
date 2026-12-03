@@ -733,7 +733,15 @@ impl KeystoreData {
             match cert {
                 Ok(mut c) => {
                     if ! import_secret_keys {
-                        c = c.strip_secret_key_material();
+                        c = match crate::utils::strip_secret_key_material(c) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                warn!("Error stripping secret key \
+                                       material: {}", e);
+                                errors += 1;
+                                continue;
+                            }
+                        };
                     }
                     ks.insert_(c, external);
                     inserted += 1;
@@ -1436,9 +1444,21 @@ impl KeystoreData {
         // First, remove the cert with that fingerprint.
         if let Some(e) = self.by_primary_fp.get_mut(fp) {
             let mut cert_ref = e.cert_mut();
-            if cert_ref.is_tsk() {
-                removed_one = true;
-                *cert_ref = cert_ref.clone().strip_secret_key_material();
+            if cert_ref.is_tsk()
+                || crate::utils::has_unknown_secret_keys(&cert_ref)
+            {
+                match crate::utils::strip_secret_key_material(
+                    cert_ref.clone())
+                {
+                    Ok(cert) => {
+                        removed_one = true;
+                        *cert_ref = cert;
+                    }
+                    Err(err) => {
+                        log!("sequoia-octopus: Error stripping secret key \
+                              material from {}: {}", fp, err);
+                    }
+                }
             }
         }
 
@@ -1467,6 +1487,24 @@ impl KeystoreData {
                             }
                         }))
                     .expect("still valid");
+
+                // If no key has secret key material left, the cert
+                // is saved as a public cert.  Then, it must not have
+                // secret key packets that we do not understand
+                // either.
+                if ! cert_ref.is_tsk()
+                    && crate::utils::has_unknown_secret_keys(&cert_ref)
+                {
+                    match crate::utils::strip_secret_key_material(
+                        cert_ref.clone())
+                    {
+                        Ok(cert) => *cert_ref = cert,
+                        Err(err) => {
+                            log!("sequoia-octopus: Error stripping secret \
+                                  key material from {}: {}", fp, err);
+                        }
+                    }
+                }
             }
         }
 
