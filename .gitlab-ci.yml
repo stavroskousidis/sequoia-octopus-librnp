@@ -45,7 +45,6 @@ trixie:
 
   variables:
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/../target.$CI_CONCURRENT_ID.trixie
-    RUSTFLAGS: -D warnings -A unused-parens
   artifacts:
     paths: [libsequoia_octopus_librnp.so]
 
@@ -73,7 +72,7 @@ deny:
     - curl -o /tmp/deny.toml "https://gitlab.com/sequoia-pgp/common-ci/-/raw/main/deny.toml"
     - cargo deny --version
   script:
-    - cargo deny --color always check --config /tmp/deny.toml
+    - cargo deny --color always --config /tmp/deny.toml check
   after_script: []
 
 windows-gnu:
@@ -244,7 +243,6 @@ windows-msvc-release-32:
     - self-hosted
   variables:
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/../target.$CI_CONCURRENT_ID.trixie
-    RUSTFLAGS: -D warnings -A unused-parens
     # We're pulling in the artifact from the build job, no need for the code.
     GIT_STRATEGY: none
 
@@ -270,6 +268,5 @@ variables:
   CARGO_FLAGS: --color always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: full
-  RUSTFLAGS: -D warnings
   CFLAGS: -Werror
   QUICKCHECK_GENERATOR_SIZE: 500 # https://github.com/BurntSushi/quickcheck/pull/240

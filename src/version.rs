@@ -67,23 +67,11 @@ pub unsafe extern "C" fn rnp_version_string_full() -> *const c_char {
     static VERSION: OnceLock<Vec<u8>> = OnceLock::new();
     VERSION.get_or_init(
         || {
-            let mut b = match option_env!("VERGEN_GIT_SHA") {
-                Some(git_sha) => {
-                    format!(
-                        "{}-{}+sequoia-openpgp-{}",
-                        env!("CARGO_PKG_VERSION"),
-                        git_sha,
-                        sequoia_openpgp::VERSION
-                    ).into_bytes()
-                }
-                None => {
-                    format!(
-                        "{}+sequoia-openpgp-{}",
-                        env!("CARGO_PKG_VERSION"),
-                        sequoia_openpgp::VERSION
-                    ).into_bytes()
-                }
-            };
+            let mut b = format!(
+                "{}+sequoia-openpgp-{}",
+                env!("CARGO_PKG_VERSION"),
+                sequoia_openpgp::VERSION
+            ).into_bytes();
             b.push(0); // Sentinel.
             b
         })

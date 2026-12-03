@@ -332,7 +332,7 @@ fn rnp_ffi_set_pass_provider(ctx: *mut RnpContext,
 }
 
 impl RnpContext {
-    pub fn policy(&self) -> RwLockReadGuard<OctopusPolicy> {
+    pub fn policy(&self) -> RwLockReadGuard<'_, OctopusPolicy> {
         self.policy.read().unwrap()
     }
 
@@ -598,7 +598,10 @@ impl RnpContext {
             }
 
             let mut rnp_key = if let Some(cert) = cert {
-                RnpKey::new(self, key.into(), cert)
+                unsafe {
+                    // SAFETY: self is a &mut RnpContext so cannot be NULL
+                    RnpKey::new(self, key.into(), cert)
+                }
             } else {
                 RnpKey::without_cert(self, key.into())
             };
