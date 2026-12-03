@@ -41,6 +41,8 @@ use crate::{
     key::RnpKey,
     error::*,
     flags::*,
+    op_sign::check_signing_key,
+    policy::signing_hash_algo,
 };
 
 pub struct RnpOpEncrypt<'a> {
@@ -169,13 +171,18 @@ fn rnp_op_encrypt_execute(op: *mut RnpOpEncrypt) -> RnpResult {
         // XXX: Pad the message if we implemented SEIPDv2 and the
         // padding packet.
 
+        let hash = signing_hash_algo(
+            op.hash.unwrap_or_default(),
+            op.signers.iter().map(|k| k.pk_algo())
+                .chain(op.agent_signers.iter().map(|(_, k)| k.pk_algo())));
+
         // Maybe sign the message.
         if let Some(key) = op.signers.pop() {
             let s =
                 op.ctx.decrypt_key_for(None, key, RnpPasswordFor::Sign)?
                 .into_keypair()?;
             let mut signer = Signer::new(message, s)?
-                .hash_algo(op.hash.unwrap_or_default())?;
+                .hash_algo(hash)?;
             for key in op.signers.drain(..) {
                 let s =
                     op.ctx.decrypt_key_for(None, key, RnpPasswordFor::Sign)?
@@ -197,7 +204,7 @@ fn rnp_op_encrypt_execute(op: *mut RnpOpEncrypt) -> RnpResult {
         } else if let Some((cert, key)) = op.agent_signers.get(0) {
             let s = gpg::agent_keypair(&*op.ctx.policy(), &cert, &key)?;
             let mut signer = Signer::new(message, s)?
-                .hash_algo(op.hash.unwrap_or_default())?;
+                .hash_algo(hash)?;
 
             for (cert, key) in &op.agent_signers[1..] {
                 let s = gpg::agent_keypair(&*op.ctx.policy(), &cert, &key)?;
@@ -286,6 +293,10 @@ fn rnp_op_encrypt_add_signature(op: *mut RnpOpEncrypt,
     if ! sig.is_null() {
         warn!("changing signature parameters not implemented");
         rnp_return_status!(RNP_ERROR_NOT_IMPLEMENTED);
+    }
+    if let Err(e) = check_signing_key(key) {
+        warn!("not signing with {:X}: {}", key.fingerprint(), e);
+        rnp_return_status!(RNP_ERROR_NO_SUITABLE_KEY);
     }
 
     rnp_return_status!(if let Ok(k) = key.deref().clone().parts_into_secret() {

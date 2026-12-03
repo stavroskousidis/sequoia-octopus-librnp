@@ -1301,7 +1301,7 @@ impl<'a> DecryptionHelper for Helper<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write;
     use std::ptr::null_mut;
 
@@ -1345,7 +1345,7 @@ mod tests {
 
     /// Creates a context and imports the certificates, including any
     /// secret key material.
-    fn ctx_with_certs(certs: &[&Cert]) -> *mut RnpContext {
+    pub(crate) fn ctx_with_certs(certs: &[&Cert]) -> *mut RnpContext {
         let mut ctx: *mut RnpContext = null_mut();
         rnp_try!(rnp_ffi_create(
             &mut ctx as *mut *mut _,
@@ -1371,14 +1371,14 @@ mod tests {
 
     /// The result of a verification or decryption operation.
     #[derive(Debug, PartialEq, Eq)]
-    struct Outcome {
+    pub(crate) struct Outcome {
         /// What rnp_op_verify_execute returned.
-        status: RnpResult,
+        pub(crate) status: RnpResult,
         /// What rnp_op_verify_signature_get_status returned for each
         /// signature.
-        signatures: Vec<RnpResult>,
+        pub(crate) signatures: Vec<RnpResult>,
         /// The content of the output.
-        output: Vec<u8>,
+        pub(crate) output: Vec<u8>,
     }
 
     /// Verifies or decrypts `message`.
@@ -1386,9 +1386,10 @@ mod tests {
     /// If `detached` is given, `message` is the signed data and
     /// `detached` the signature.  If `flags` is given, they are set
     /// using rnp_op_verify_set_flags.
-    fn execute(ctx: *mut RnpContext, message: &[u8],
-               detached: Option<&[u8]>, flags: Option<RnpVerifyFlags>)
-               -> Outcome
+    pub(crate) fn execute(ctx: *mut RnpContext, message: &[u8],
+                          detached: Option<&[u8]>,
+                          flags: Option<RnpVerifyFlags>)
+                          -> Outcome
     {
         let mut input: *mut RnpInput = null_mut();
         rnp_try!(rnp_input_from_memory(
