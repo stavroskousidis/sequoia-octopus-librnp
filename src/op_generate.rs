@@ -153,11 +153,13 @@ fn generate_rfc9980_cert(algo: PublicKeyAlgorithmSpecification,
                        .into())
                 },
                 Packet::SecretKey(key) => match password {
-                    Some(p) => Ok(key.encrypt_secret(p)?.into()),
+                    Some(p) => Ok(
+                        crate::protection::encrypt_secret(key, p)?.into()),
                     None => Ok(key.into()),
                 },
                 Packet::SecretSubkey(key) => match password {
-                    Some(p) => Ok(key.encrypt_secret(p)?.into()),
+                    Some(p) => Ok(
+                        crate::protection::encrypt_secret(key, p)?.into()),
                     None => Ok(key.into()),
                 },
                 p => Ok(p),
@@ -416,7 +418,7 @@ fn rnp_op_generate_execute(op: *mut RnpOpGenerate) -> RnpResult {
                 };
 
                 if let Some(p) = op.password.as_ref() {
-                    key = key.encrypt_secret(p)?;
+                    key = crate::protection::encrypt_secret(key, p)?;
                 }
 
                 // Keep the key's role: Sequoia needs it to decrypt
@@ -1234,6 +1236,69 @@ mod tests {
             assert_eq!(vc.keys().for_signing().count(), 1);
             assert_eq!(vc.keys().for_transport_encryption().count(), 1);
         }
+        rnp_try!(rnp_ffi_destroy(ctx));
+    }
+
+    /// Generated keys with a password are protected like the keys
+    /// that rnp_key_protect protects: v6 keys using AEAD with
+    /// AES-256 and OCB, and the iterated and salted S2K (answer 11b);
+    /// v4 keys as before, the ML-KEM-768+X25519 subkey of a v4 key
+    /// too, like in RNP.
+    #[test]
+    fn generate_protection() {
+        use crate::testdata::protection::{
+            assert_protected_as_before,
+            assert_v6_protection,
+        };
+
+        let password = "secret";
+        let ctx = ctx_with_certs(&[]);
+        let mut passwords = Passwords { password: Some(password), calls: 0 };
+        rnp_try!(rnp_ffi_set_pass_provider(
+            ctx, password_cb, &mut passwords as *mut _ as *mut c_void));
+
+        // v4 keys, on every backend, and the v4 ML-KEM-768+X25519
+        // subkey where the backend has the algorithm.
+        let (fp, version) =
+            generate_primary(ctx, "EDDSA", false, Some(password)).unwrap();
+        assert_eq!(version, 4);
+        generate_subkey(ctx, &fp, "ECDH", false, Some(password)).unwrap();
+        let mlkem = PublicKeyAlgorithm::MLKEM768_X25519.is_supported();
+        if mlkem {
+            generate_subkey(ctx, &fp, "ML-KEM-768+X25519", false,
+                            Some(password)).unwrap();
+        }
+        let v4 = cert(ctx, &fp);
+        assert_eq!(v4.keys().secret().count(), if mlkem { 3 } else { 2 });
+        for ka in v4.keys().secret() {
+            assert_eq!(ka.key().version(), 4);
+            assert_protected_as_before(ka.key());
+            check_key_works(ka.key(), Some(password));
+        }
+
+        // v6 keys, where the backend has the algorithms.
+        let algo = PublicKeyAlgorithm::MLDSA65_Ed25519;
+        if can_sign_using(algo) {
+            let (fp, version) = generate_primary(
+                ctx, "ML-DSA-65+ED25519", true, Some(password)).unwrap();
+            assert_eq!(version, 6);
+            for kem in ["ML-KEM-768+X25519", "ML-KEM-1024+X448"] {
+                generate_subkey(ctx, &fp, kem, true, Some(password)).unwrap();
+            }
+            let v6 = cert(ctx, &fp);
+            assert_eq!(v6.keys().secret().count(), 3);
+            for ka in v6.keys().secret() {
+                assert_v6_protection(ka.key());
+                check_key_works(ka.key(), Some(password));
+            }
+        } else {
+            assert_ne!(backend_has_rfc9980(), Some(true));
+        }
+        if backend_has_rfc9980() == Some(true) {
+            assert!(mlkem);
+            assert!(can_sign_using(algo));
+        }
+
         rnp_try!(rnp_ffi_destroy(ctx));
     }
 }

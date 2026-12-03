@@ -111,6 +111,7 @@ use signature::RnpSignature;
 #[allow(dead_code)]
 pub mod key;
 use key::RnpKey;
+pub mod protection;
 #[allow(dead_code)]
 pub mod iter;
 #[allow(dead_code)]
@@ -596,7 +597,7 @@ impl RnpContext {
                 return Ok(k.clone());
             }
 
-            let rnp_key = if let Some(cert) = cert {
+            let mut rnp_key = if let Some(cert) = cert {
                 unsafe {
                     // SAFETY: self is a &mut RnpContext so cannot be NULL
                     RnpKey::new(self, key.into(), cert)
@@ -604,6 +605,7 @@ impl RnpContext {
             } else {
                 RnpKey::without_cert(self, key.into())
             };
+            rnp_key.restore_role(cert);
 
             if let Some(pw) = self.request_password(Some(&rnp_key), reason) {
                 key = Key::<UnspecifiedParts, UnspecifiedRole>::from(rnp_key)
