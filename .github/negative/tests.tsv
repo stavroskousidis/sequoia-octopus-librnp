@@ -1,0 +1,51 @@
+# The negative tests of RFC 9980 (work package I1b): one test per line, with
+# the rule it shows and its section. Fork-only file, master copy in
+# stavroskousidis/pqc-octopus, fork-files/sequoia-octopus-librnp/.github/negative/.
+# Explained in analysis/I1b-negative-tests.md there. Run by run-suite.py.
+test	section	rule
+op_verify::tests::rfc9980_digest_size	RFC 9980 5.3.1, 6.2.1	ML-DSA and SLH-DSA signatures over SHA2-224 are invalid
+key::tests::rfc9980_self_signatures	RFC 9980 5.3.1, 6.2.1, 3.5	rnp_signature_is_valid rejects self-signatures over SHA2-224 and of the wrong version
+policy::tests::policy_checks_self_signatures	RFC 9980 5.3.1, 6.2.1	a certificate whose self-signatures use SHA2-224 is not valid
+policy::tests::digest_size	RFC 9980 5.3.1, 6.2.1	minimum digest size per algorithm
+policy::tests::digest_size_error	RFC 9980 5.3.1, 6.2.1	minimum digest size: the error names the rule
+policy::tests::policy_checks_signatures	RFC 9980 5.3.1, 6.2.1	the policy rejects signatures of the wrong version or digest size
+policy::tests::relaxed_policy	RFC 9980 5.3.1, 6.2.1	the relaxed policy keeps the rules of RFC 9980
+op_sign::tests::rfc9980_sign	RFC 9980 5.3.1, 6.2.1	the Octopus signs with at least SHA2-256 and v6 signatures
+policy::tests::signing_hash	RFC 9980 5.3.1, 6.2.1	SHA2-256 instead of a smaller hash when signing
+key::tests::revocation_rules	RFC 9980 3.5, 5.3.1, 6.2.1	revocations: no v4 signer of IDs 30 to 34, at least SHA2-256
+key::tests::set_expiration_signing_subkey_backsig_hash	RFC 9980 5.3.1, 6.2.1	new primary key binding signatures use at least SHA2-256
+op_verify::tests::rfc9980_signature_version	RFC 9980 5.3.1, 6.2.1	v4 signatures with IDs 30 to 34 are invalid
+policy::tests::signature_version	RFC 9980 5.3.1, 6.2.1	signature version per algorithm
+key::tests::rfc9980_key_version_binding_subkeys	RFC 9980 3.5	v4 subkeys of IDs 30 to 34 and 36 are unusable
+key::tests::rfc9980_key_version_binding_primary_keys	RFC 9980 3.5	v4 primary keys of IDs 30 to 36 are unusable
+op_verify::tests::rfc9980_key_version_binding_signatures	RFC 9980 3.5, 5.3.2, 6.2.2	signatures by v4 keys of IDs 30 to 34 are invalid
+op_verify::tests::rfc9980_key_version_binding_decryption	RFC 9980 3.5, 4.3.2	no decryption with a v4 ML-KEM-1024+X448 subkey
+op_sign::tests::rfc9980_key_version_binding_signers	RFC 9980 3.5	no signing with keys that violate the key version binding
+op_sign::tests::rfc9980_v4_key_does_not_sign	RFC 9980 3.5, 5.3.1, 6.2.1	a valid v4 key of IDs 30 to 34 does not sign
+op_generate::tests::rfc9980_generate_refused	RFC 9980 3.5	forbidden key generation is refused
+op_generate::tests::rfc9980_generate_v4	RFC 9980 3.5	v4: only an ML-KEM-768+X25519 encryption subkey
+key::tests::set_expiration_key_version_binding	RFC 9980 3.5	no new signatures for keys that violate the key version binding
+key::tests::rfc9980_revoke_v4_key	RFC 9980 3.5, 5.3.1, 6.2.1	a v4 key of IDs 30 to 34 makes no revocation
+policy::tests::key_version_binding	RFC 9980 3.5	key version binding per algorithm, version and role
+policy::tests::key_version_binding_error	RFC 9980 3.5	key version binding: the error names the rule
+policy::tests::policy_checks_subkeys	RFC 9980 3.5	the policy rejects subkeys that violate the key version binding
+policy::tests::policy_checks_primary_keys	RFC 9980 3.5	the policy rejects v4 primary keys of IDs 30 to 36
+policy::tests::key_version_binding_rfc9980_vectors	RFC 9980 3.5	the keys of Appendix A satisfy the key version binding
+op_verify::tests::rfc9980_pkesk_symmetric_algorithm	RFC 9980 4.3.1	v3 PKESK for ML-KEM with a cipher other than AES is not decrypted
+op_encrypt::tests::rfc9980_encrypt_with_seipdv1_recipient	RFC 9980 4.3.1	v3 PKESK for ML-KEM only with AES; ML-KEM-1024+X448 refused with SEIPDv1
+op_encrypt::tests::check_recipients_rules	RFC 9980 4.3.1	the recipient check on every backend
+policy::tests::pkesk_symmetric_algorithm	RFC 9980 4.3.1	cipher rule for v3 PKESK
+op_verify::tests::rfc9980_modified_pkesks	RFC 9980 4.2, 4.3.1	modified ECDH or ML-KEM ciphertext, wrapped key or cipher octet: not decrypted
+key::tests::rfc9980_subkey_binding_hash	RFC 9980 7.2; RFC 9580 9.5	subkey binding signatures with MD5, SHA-1 or RIPEMD-160 are invalid
+op_verify::tests::rfc9980_modified_signatures	RFC 9980 3.2, 5.2.3	a composite signature with one modified component is invalid
+key::tests::unknown_algorithm_properties	forward compatibility	a subkey of ID 37 does no harm
+key::tests::unknown_algorithm_subkey_is_kept	forward compatibility	a subkey of ID 37 survives import, export and saving
+key::tests::unknown_algorithm_secret_subkey_is_kept	forward compatibility; RFC 9580 10.2	a secret subkey of ID 37 stays in the secret keyring only
+key::tests::unknown_algorithm_secret_subkey_not_in_public_keyring	forward compatibility; RFC 9580 10.2	a secret subkey of ID 37 never reaches the public keyring
+key::tests::unknown_algorithm_secret_subkey_removed_with_last_subkey	forward compatibility; RFC 9580 10.2	a secret subkey of ID 37 goes with the last known secret
+key::tests::unknown_algorithm_primary_key_is_kept	forward compatibility	a certificate with a primary key of ID 37 harms no other
+op_verify::tests::rfc9980_signatures_next_to_others	forward compatibility; RFC 9980 3.3	a signature of ID 37 next to others does no harm
+op_verify::tests::rfc9980_unknown_algorithm_pkesk	forward compatibility	a PKESK of ID 37 next to the message's own does no harm
+op_verify::tests::rfc9980_not_decrypted_by_gpg_agent	no gpg-agent path for post-quantum keys	gpg-agent is not asked to decrypt for IDs 30 to 36
+key::tests::rfc9980_not_on_gpg_agent	no gpg-agent path for post-quantum keys	keys of IDs 30 to 36 are never reported as held by gpg-agent
+keystore::tests::gpg_agent_may_hold_rfc9980	no gpg-agent path for post-quantum keys	the keystore does not ask gpg-agent about such keys
