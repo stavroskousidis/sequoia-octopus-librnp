@@ -5907,6 +5907,223 @@ Pnn+We1aTBhaGa86AQ==
         Ok(())
     }
 
+    /// RFC 9980, Section 7.2: a subkey binding signature over a key
+    /// using one of the algorithms of RFC 9980 that is made with MD5,
+    /// SHA-1 or RIPEMD-160 must be treated as invalid.
+    ///
+    /// We have no rule of our own for this.  For v4 signatures, the
+    /// standard policy rejects these hash algorithms in binding
+    /// signatures, also in signatures that are older than its
+    /// cutoffs.  A v6 signature cannot use them at all: RFC 9580,
+    /// Table 23 defines no salt size for them, and Section 5.2.3
+    /// requires one.  This test shows, for the encryption subkeys of
+    /// RFC 9980 in v4 and v6 certificates:
+    ///
+    ///   - a v4 binding signature made with one of them leaves the
+    ///     subkey unusable at the interface,
+    ///   - Sequoia refuses to make such a v6 binding signature, and a
+    ///     v6 binding signature whose hash algorithm octet is changed
+    ///     to one of them leaves the subkey unusable, too,
+    ///   - the same subkeys with a SHA2-256 binding signature are
+    ///     usable.
+    ///
+    /// The signing subkeys of RFC 9980 are v6 keys (Section 3.5), so
+    /// for them only the v6 case applies.
+    ///
+    /// The subkeys are not keys, see `dummy_public_key`, so this test
+    /// does the same with every cryptographic backend, except that we
+    /// encrypt only to keys whose algorithm the backend supports, and
+    /// that a v4 binding signature can only be made with a hash
+    /// algorithm that the backend supports.
+    #[test]
+    fn rfc9980_subkey_binding_hash() -> openpgp::Result<()> {
+        use openpgp::cert::{CertBuilder, CipherSuite};
+        use openpgp::packet::key::{Key4, Key6, SubordinateRole};
+        use openpgp::Profile;
+        use openpgp::types::KeyFlags;
+        use crate::testdata::key_version_binding::dummy_public_key;
+
+        // 2020-09-13.  The cutoffs of the standard policy for SHA-1
+        // and RIPEMD-160 in binding signatures are later.
+        let then = UNIX_EPOCH + Duration::new(1_600_000_000, 0);
+        let now = SystemTime::now() - Duration::new(60, 0);
+
+        // Returns a Signature packet with the given body.
+        fn signature_packet(body: &[u8]) -> Vec<u8> {
+            // A new format packet header with a five-octet length
+            // (RFC 9580, Sections 4.2.1 and 4.2.1.3).
+            let mut packet = vec![0xc0 | 2, 0xff];
+            packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            packet.extend_from_slice(body);
+            packet
+        }
+
+        // Imports the certificate, the subkey and its binding
+        // signature, and checks what the interface reports.
+        let check = |cert: &Cert, subkey: &Key<PublicParts, _>,
+                     binding: &[u8], good: bool, what: &str|
+                     -> openpgp::Result<()>
+        {
+            let mut data = cert.to_vec()?;
+            data.extend_from_slice(&Packet::from(subkey.clone()).to_vec()?);
+            data.extend_from_slice(binding);
+
+            let ctx = new_ctx();
+            assert_eq!(
+                import_keys(ctx, &data, RNP_LOAD_SAVE_PUBLIC_KEYS),
+                (RNP_SUCCESS,
+                 vec![("new".into(), "unknown".into(),
+                       cert.fingerprint().to_hex())]),
+                "{}", what);
+            assert_eq!(key_counts(ctx), (1, 0), "{}", what);
+
+            // The subkey is there, and it is listed.
+            let key = locate(ctx, &subkey.fingerprint());
+            assert!(is_sub(key), "{}", what);
+            assert_eq!(get_version(key), subkey.version() as u32,
+                       "{}", what);
+            let state = KeyState::of(key);
+            assert!(! state.sign && ! state.certify, "{}", what);
+            assert_eq!(state.encrypt, good, "{}", what);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+
+            // The primary key is usable either way, and the subkey
+            // is its only key for encryption.
+            let key = locate(ctx, &cert.fingerprint());
+            let state = KeyState::of(key);
+            assert!(! state.revoked, "{}", what);
+            assert!(state.certify, "{}", what);
+            assert!(! state.encrypt, "{}", what);
+            assert_eq!(
+                add_recipient(ctx, key),
+                if good && subkey.pk_algo().is_supported() {
+                    RNP_SUCCESS
+                } else {
+                    RNP_ERROR_KEY_NOT_FOUND
+                },
+                "{}", what);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+            Ok(())
+        };
+
+        #[allow(deprecated)]
+        let weak = [HashAlgorithm::MD5, HashAlgorithm::SHA1,
+                    HashAlgorithm::RipeMD];
+
+        let mut tested = 0;
+        for version in [4, 6] {
+            let (tsk, _) = CertBuilder::new()
+                .set_profile(if version == 4 {
+                    Profile::RFC4880
+                } else {
+                    Profile::RFC9580
+                })?
+                .set_cipher_suite(CipherSuite::Cv25519)
+                .set_creation_time(then)
+                .add_userid("alice")
+                .generate()?;
+            assert_eq!(tsk.primary_key().key().version(), version);
+            assert_eq!(tsk.keys().count(), 1);
+            let cert = tsk.clone().strip_secret_key_material();
+            let mut signer = tsk.primary_key().key().clone()
+                .parts_into_secret()?.into_keypair()?;
+
+            // RFC 9980, Section 3.5: ML-KEM-1024+X448 is not allowed
+            // in v4 keys at all.
+            let algos: &[PublicKeyAlgorithm] = if version == 4 {
+                &[PublicKeyAlgorithm::MLKEM768_X25519]
+            } else {
+                &[PublicKeyAlgorithm::MLKEM768_X25519,
+                  PublicKeyAlgorithm::MLKEM1024_X448]
+            };
+
+            for &algo in algos {
+                let subkey: Key<PublicParts, SubordinateRole> =
+                    if version == 4 {
+                        Key4::new(then, algo, dummy_public_key(algo))?.into()
+                    } else {
+                        Key6::new(then, algo, dummy_public_key(algo))?.into()
+                    };
+
+                for t in [then + Duration::new(DAY as u64, 0), now] {
+                    let when = if t == now { "now" } else { "2020-09-14" };
+                    let mut binding = |hash| {
+                        SignatureBuilder::new(SignatureType::SubkeyBinding)
+                            .set_signature_creation_time(t)?
+                            .set_hash_algo(hash)
+                            .set_key_flags(KeyFlags::empty()
+                                           .set_transport_encryption()
+                                           .set_storage_encryption())?
+                            .sign_subkey_binding(&mut signer, None, &subkey)
+                    };
+
+                    // SHA2-256 is good.
+                    let what = format!("v{} {}, binding signature with \
+                                        SHA256 made {}",
+                                       version, algo, when);
+                    let good = binding(HashAlgorithm::SHA256)?;
+                    assert_eq!(good.version(), version, "{}", what);
+                    // The body, without the packet header.
+                    let good_body =
+                        openpgp::serialize::MarshalInto::to_vec(&good)?;
+                    check(&cert, &subkey,
+                          &Packet::from(good).to_vec()?, true, &what)?;
+
+                    for hash in weak {
+                        let what = format!("v{} {}, binding signature \
+                                            with {} made {}",
+                                           version, algo, hash, when);
+                        let packet = match binding(hash) {
+                            Ok(sig) if version == 4 => {
+                                assert_eq!(sig.version(), 4, "{}", what);
+                                assert_eq!(sig.hash_algo(), hash,
+                                           "{}", what);
+                                Packet::from(sig).to_vec()?
+                            }
+                            Ok(_) =>
+                                panic!("{}: Sequoia made it", what),
+                            Err(e) if version == 4 => {
+                                // Without the hash algorithm,
+                                // nobody can make or check the
+                                // signature.
+                                assert!(! hash.is_supported(),
+                                        "{}: {}", what, e);
+                                eprintln!("{}: {} is not supported by \
+                                           the cryptographic backend",
+                                          what, hash);
+                                continue;
+                            }
+                            Err(_) => {
+                                // The SHA2-256 signature, claiming
+                                // to use the weak hash algorithm.
+                                // The hash algorithm is the fourth
+                                // octet of a v6 signature (RFC 9580,
+                                // Section 5.2.3).
+                                assert_eq!(good_body[0], 6);
+                                assert_eq!(good_body[3],
+                                           u8::from(HashAlgorithm::SHA256));
+                                let mut body = good_body.clone();
+                                body[3] = hash.into();
+                                signature_packet(&body)
+                            }
+                        };
+                        check(&cert, &subkey, &packet, false, &what)?;
+                        tested += 1;
+                    }
+                }
+            }
+        }
+
+        // One v4 and two v6 subkeys, three hash algorithms, two
+        // times, except for MD5 with v4 if the backend lacks it.
+        assert!(tested >= 3 * 3 * 2 - 2, "{}", tested);
+        Ok(())
+    }
+
     /// Returns what rnp_key_get_protection_type reports.
     fn protection_type(key: *mut RnpKey) -> String {
         let mut typ: *const c_char = std::ptr::null();
