@@ -27,6 +27,7 @@ use openpgp::{
         CertRevocationBuilder,
         SubkeyRevocationBuilder,
         amalgamation::ValidAmalgamation,
+        amalgamation::key::ValidErasedKeyAmalgamation,
     },
     packet::{
         Packet,
@@ -34,9 +35,11 @@ use openpgp::{
         UserID,
         Key,
         key::{
+            PublicParts,
             UnspecifiedParts,
             UnspecifiedRole,
         },
+        signature::SignatureBuilder,
     },
     policy::Policy,
     serialize::Serialize,
@@ -45,6 +48,7 @@ use openpgp::{
         PublicKeyAlgorithm,
         ReasonForRevocation,
         RevocationStatus,
+        SignatureType,
     },
 };
 
@@ -1659,6 +1663,49 @@ fn wait_to_supersede<'a, I>(sigs: I)
     }
 }
 
+/// Makes the binding signature that changes the expiration of a
+/// subkey that can sign, if Sequoia would make its primary key
+/// binding signature with a hash algorithm that RFC 9980 forbids.
+///
+/// Sequoia's `set_expiration_time` makes the primary key binding
+/// signature with the hash algorithm of the binding signature that it
+/// supersedes.  If the subkey uses one of the signature algorithms of
+/// RFC 9980, the primary key binding signature must use a hash
+/// algorithm with a digest of at least 256 bits (Sections 5.3.1 and
+/// 6.2.1), but a binding signature made by a primary key using
+/// another algorithm need not.  Then this makes the signature like
+/// Sequoia does, with SHA-256 for the primary key binding signature,
+/// see [`crate::policy::signing_hash_algo`].  Otherwise, it returns
+/// `None`, and Sequoia's function is to be used.
+fn subkey_expiration_with_backsig_hash(
+    vka: &ValidErasedKeyAmalgamation<'_, PublicParts>,
+    primary_signer: &mut dyn openpgp::crypto::Signer,
+    subkey_signer: &mut dyn openpgp::crypto::Signer,
+    validity: Option<Duration>)
+    -> openpgp::Result<Option<Vec<Signature>>>
+{
+    let binding = vka.binding_signature();
+    let hash = crate::policy::signing_hash_algo(
+        binding.hash_algo(), Some(vka.key().pk_algo()));
+    if hash == binding.hash_algo() {
+        return Ok(None);
+    }
+
+    let primary = vka.cert().primary_key().key();
+    let subkey = vka.key().role_as_subordinate();
+    let now = SystemTime::now();
+    let backsig = SignatureBuilder::new(SignatureType::PrimaryKeyBinding)
+        .set_signature_creation_time(now)?
+        .set_hash_algo(hash)
+        .sign_primary_key_binding(subkey_signer, primary, subkey)?;
+    let sig = SignatureBuilder::from(binding.clone())
+        .set_signature_creation_time(now)?
+        .set_key_validity_period(validity)?
+        .set_embedded_signature(backsig)?
+        .sign_subkey_binding(primary_signer, primary, subkey)?;
+    Ok(Some(vec![sig]))
+}
+
 #[no_mangle] pub unsafe extern "C"
 fn rnp_key_set_expiration(key: *mut RnpKey,
                           expiry: u32)
@@ -1679,6 +1726,25 @@ fn rnp_key_set_expiration(key: *mut RnpKey,
     } else {
         rnp_return_status!(RNP_ERROR_NO_SUITABLE_KEY);
     };
+
+    // The primary key makes the new signatures, also for a subkey.
+    // If it violates the key version binding of RFC 9980 (Section
+    // 3.5), they would be v4 signatures that RFC 9980 forbids
+    // (Sections 5.3.1 and 6.2.1); a subkey that violates it is not
+    // used.  Refuse before asking for a password.
+    let primary = cert.primary_key().key();
+    let violation = crate::policy::check_key_version_binding(
+        primary.version(), primary.pk_algo(), true)
+        .and_then(|()| if cert.fingerprint() == key.fingerprint() {
+            Ok(())
+        } else {
+            crate::policy::check_key_version_binding(
+                key.version(), key.pk_algo(), false)
+        });
+    if let Err(e) = violation {
+        warn!("rnp_key_set_expiration: {}", e);
+        rnp_return_status!(RNP_ERROR_NO_SUITABLE_KEY);
+    }
 
     fn f(ctx: &mut RnpContext, cert: Cert, key: &RnpKey,
          expiry: Option<Duration>)
@@ -1757,13 +1823,24 @@ fn rnp_key_set_expiration(key: *mut RnpKey,
             // signature.
             wait_to_supersede(std::iter::once(vka.binding_signature()));
 
-            vka.set_expiration_time(
-                &mut primary_signer,
-                subkey_signer.as_mut()
-                    .map(|pair| -> &mut dyn openpgp::crypto::Signer {
-                        &mut *pair
-                    }),
-                absolute_expiration_time)?
+            let sigs = if let Some(subkey_signer) = subkey_signer.as_mut() {
+                subkey_expiration_with_backsig_hash(
+                    &vka, &mut primary_signer, subkey_signer, expiry)?
+            } else {
+                None
+            };
+
+            if let Some(sigs) = sigs {
+                sigs
+            } else {
+                vka.set_expiration_time(
+                    &mut primary_signer,
+                    subkey_signer.as_mut()
+                        .map(|pair| -> &mut dyn openpgp::crypto::Signer {
+                            &mut *pair
+                        }),
+                    absolute_expiration_time)?
+            }
         };
 
         // Merge the updated cert into the store.
@@ -7238,6 +7315,541 @@ Pnn+We1aTBhaGa86AQ==
         }
         let r = unsafe { rnp_ffi_destroy(ctx) };
         assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// Returns the certificate in the context's keystore.
+    fn stored_cert(ctx: *mut RnpContext, fp: &openpgp::Fingerprint) -> Cert {
+        let ks = unsafe { &*ctx }.certs.read();
+        let cert = ks.by_primary_fp(fp).unwrap();
+        cert.clone()
+    }
+
+    /// Returns the signatures of the certificate in the context's
+    /// keystore that `before` does not have.
+    fn new_signatures(ctx: *mut RnpContext, before: &Cert) -> Vec<Signature> {
+        let signatures = |cert: Cert| cert.into_packets()
+            .filter_map(|p| match p {
+                Packet::Signature(sig) => Some(sig),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let old = signatures(before.clone());
+        signatures(stored_cert(ctx, &before.fingerprint())).into_iter()
+            .filter(|sig| ! old.contains(sig))
+            .collect()
+    }
+
+    /// Checks a self-signature made for a key of the given version:
+    /// it has the version of the key (RFC 9580, Section 10.1.1),
+    /// satisfies the rules of RFC 9980, Sections 5.3.1 and 6.2.1, and
+    /// uses neither MD5, SHA-1 nor RIPEMD-160 (RFC 9980, Section 7.2,
+    /// for subkey binding signatures).  Likewise its embedded
+    /// signatures.
+    fn check_self_signature(sig: &Signature, version: u8, what: &str) {
+        for sig in std::iter::once(sig).chain(sig.embedded_signatures()) {
+            assert_eq!(sig.version(), version, "{}", what);
+            if let Err(e) = crate::policy::check_signature(sig) {
+                panic!("{}: {}", what, e);
+            }
+            assert!(! [HashAlgorithm::MD5, HashAlgorithm::SHA1,
+                       HashAlgorithm::RipeMD].contains(&sig.hash_algo()),
+                    "{}: {}", what, sig.hash_algo());
+        }
+    }
+
+    /// Changing the expiration of the keys of RFC 9980, Appendix A.
+    ///
+    /// The new signatures are made by the primary key, have its
+    /// version (RFC 9580, Section 10.1.1), and satisfy RFC 9980,
+    /// Sections 5.3.1, 6.2.1 and 7.2; with them, the keys expire as
+    /// asked under the policy.
+    #[test]
+    fn rfc9980_set_expiration() -> openpgp::Result<()> {
+        use crate::testdata::{
+            rfc9980::VECTORS,
+            signatures::{can_sign_using, expected_signers},
+        };
+
+        let mut tested = Vec::new();
+        for v in VECTORS {
+            let cert = Cert::from_bytes(v.tsk)?;
+            let primary = cert.primary_key().key();
+            let algo = primary.pk_algo();
+            if ! can_sign_using(algo) {
+                eprintln!("{}: cannot sign using {}", v.section, algo);
+                continue;
+            }
+            let version = primary.version();
+            let subkey = cert.keys().subkeys().next().unwrap().key().clone();
+            let ctx = ctx_with_tsk(&cert)?;
+
+            // The primary key: a direct key signature, and a binding
+            // signature for the user ID.
+            let what = format!("{} primary key", v.section);
+            set_expiration(ctx, &cert.fingerprint(), 100 * DAY);
+            let sigs = new_signatures(ctx, &cert);
+            assert_eq!(sigs.len(), 2, "{}", what);
+            assert_eq!(sigs.iter()
+                       .filter(|s| s.typ() == SignatureType::DirectKey)
+                       .count(), 1, "{}", what);
+            assert_eq!(sigs.iter()
+                       .filter(|s| s.typ() == SignatureType::PositiveCertification)
+                       .count(), 1, "{}", what);
+            for sig in &sigs {
+                assert_eq!(sig.pk_algo(), algo, "{}", what);
+                check_self_signature(sig, version, &what);
+            }
+            assert_eq!(get_expiration(ctx, &cert.fingerprint()), 100 * DAY,
+                       "{}", what);
+
+            // The subkey: a binding signature.
+            let what = format!("{} subkey", v.section);
+            let before = stored_cert(ctx, &cert.fingerprint());
+            let key = locate(ctx, &subkey.fingerprint());
+            let r = unsafe { rnp_key_set_expiration(key, 200 * DAY) };
+            let r2 = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r2, RNP_SUCCESS);
+            // Only the primary key signs, so this does not depend on
+            // whether the backend supports the subkey's algorithm.
+            assert_eq!(r, RNP_SUCCESS, "{}", what);
+            let sigs = new_signatures(ctx, &before);
+            assert_eq!(sigs.len(), 1, "{}", what);
+            assert_eq!(sigs[0].typ(), SignatureType::SubkeyBinding,
+                       "{}", what);
+            assert_eq!(sigs[0].pk_algo(), algo, "{}", what);
+            assert_eq!(sigs[0].embedded_signatures().count(), 0, "{}", what);
+            check_self_signature(&sigs[0], version, &what);
+            assert_eq!(get_expiration(ctx, &subkey.fingerprint()), 200 * DAY,
+                       "{}", what);
+            assert_eq!(get_expiration(ctx, &cert.fingerprint()), 100 * DAY,
+                       "{}", what);
+
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+            tested.push(u8::from(algo));
+        }
+
+        // Make sure that we tested what we meant to test.  A.1.1 and
+        // A.2.1 have Ed25519 primary keys.
+        eprintln!("changed the expiration with: {:?}", tested);
+        assert_eq!(tested.iter().filter(|a| **a == 27).count(), 2);
+        if let Some(mut expected) = expected_signers() {
+            expected.dedup();
+            tested.dedup();
+            assert_eq!(tested, expected);
+        }
+        Ok(())
+    }
+
+    /// A v6 signing subkey whose binding signature is made by a
+    /// primary key using a classic algorithm, with SHA-224 or
+    /// SHA-384, and whose primary key binding signature uses SHA-512.
+    ///
+    /// When the subkey's expiration changes, Sequoia makes its
+    /// primary key binding signature with the hash algorithm of the
+    /// binding signature.  If the subkey uses one of the signature
+    /// algorithms of RFC 9980, SHA-224 is not allowed (Sections 5.3.1
+    /// and 6.2.1): we use SHA-256, and the subkey stays valid.  For
+    /// an Ed25519 subkey, and with SHA-384, the hash algorithm is
+    /// that of the binding signature, as before.
+    #[test]
+    fn set_expiration_signing_subkey_backsig_hash() -> openpgp::Result<()> {
+        use openpgp::packet::key::{Key6, SecretParts, SubordinateRole};
+        use openpgp::types::KeyFlags;
+        use crate::testdata::{
+            key_version_binding::FAST_SIGNATURE_ALGORITHMS,
+            rfc9980::backend_has_rfc9980,
+            signatures::can_sign_using,
+        };
+        type K6 = Key6<SecretParts, SubordinateRole>;
+
+        let mut tested = Vec::new();
+        for algo in std::iter::once(PublicKeyAlgorithm::Ed25519)
+            .chain(FAST_SIGNATURE_ALGORITHMS)
+        {
+            if ! can_sign_using(algo) {
+                continue;
+            }
+            for binding_hash in [HashAlgorithm::SHA224, HashAlgorithm::SHA384] {
+                let what = format!("{} {}", algo, binding_hash);
+                let subkey: Key<SecretParts, SubordinateRole> = match algo {
+                    PublicKeyAlgorithm::Ed25519 => K6::generate_ed25519()?,
+                    PublicKeyAlgorithm::MLDSA65_Ed25519 =>
+                        K6::generate_mldsa65_ed25519()?,
+                    PublicKeyAlgorithm::MLDSA87_Ed448 =>
+                        K6::generate_mldsa87_ed448()?,
+                    PublicKeyAlgorithm::SLHDSA128f => K6::generate_slhdsa128f()?,
+                    _ => unreachable!(),
+                }.into();
+                let (cert, _) = openpgp::cert::CertBuilder::new()
+                    .set_profile(openpgp::Profile::RFC9580)?
+                    .set_cipher_suite(openpgp::cert::CipherSuite::Cv25519)
+                    .set_creation_time(
+                        SystemTime::now() - Duration::new(DAY as u64, 0))
+                    .add_userid("alice")
+                    .generate()?;
+                let primary = cert.primary_key().key();
+                assert_eq!(primary.version(), 6);
+                assert_eq!(primary.pk_algo(), PublicKeyAlgorithm::Ed25519);
+                let mut primary_signer =
+                    primary.clone().parts_into_secret()?.into_keypair()?;
+                let mut subkey_signer = subkey.clone().into_keypair()?;
+                let backsig =
+                    SignatureBuilder::new(SignatureType::PrimaryKeyBinding)
+                    .set_hash_algo(HashAlgorithm::SHA512)
+                    .sign_primary_key_binding(&mut subkey_signer, primary,
+                                              &subkey)?;
+                let binding =
+                    SignatureBuilder::new(SignatureType::SubkeyBinding)
+                    .set_hash_algo(binding_hash)
+                    .set_key_flags(KeyFlags::empty().set_signing())?
+                    .set_embedded_signature(backsig)?
+                    .sign_subkey_binding(&mut primary_signer, primary,
+                                         &subkey)?;
+                let cert = cert.insert_packets(
+                    vec![Packet::from(subkey.clone()), binding.into()])?.0;
+                let fp = subkey.fingerprint();
+
+                let ctx = ctx_with_tsk(&cert)?;
+                let key = locate(ctx, &fp);
+                let state = KeyState::of(key);
+                assert!(state.sign, "{}", what);
+                assert_eq!(state.expiration, 0, "{}", what);
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+
+                set_expiration(ctx, &fp, 300 * DAY);
+                let sigs = new_signatures(ctx, &cert);
+                assert_eq!(sigs.len(), 1, "{}", what);
+                let sig = &sigs[0];
+                assert_eq!(sig.typ(), SignatureType::SubkeyBinding, "{}", what);
+                check_self_signature(sig, 6, &what);
+                let backsigs = sig.embedded_signatures().collect::<Vec<_>>();
+                assert_eq!(backsigs.len(), 1, "{}", what);
+                assert_eq!(backsigs[0].typ(), SignatureType::PrimaryKeyBinding,
+                           "{}", what);
+                assert_eq!(backsigs[0].pk_algo(), algo, "{}", what);
+                // It is a new one, not the one of the old binding
+                // signature, which used SHA-512.
+                assert_eq!(backsigs[0].signature_creation_time(),
+                           sig.signature_creation_time(), "{}", what);
+                let expected = if algo != PublicKeyAlgorithm::Ed25519
+                    && binding_hash == HashAlgorithm::SHA224
+                {
+                    HashAlgorithm::SHA256
+                } else {
+                    binding_hash
+                };
+                assert_eq!(backsigs[0].hash_algo(), expected, "{}", what);
+
+                // The subkey is still for signing, and expires as asked.
+                let key = locate(ctx, &fp);
+                let state = KeyState::of(key);
+                assert!(state.sign, "{}", what);
+                assert_eq!(state.expiration, 300 * DAY, "{}", what);
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+
+                let r = unsafe { rnp_ffi_destroy(ctx) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+            tested.push(algo);
+        }
+
+        // Make sure that we tested what we meant to test.
+        eprintln!("tested: {:?}", tested);
+        match backend_has_rfc9980() {
+            Some(true) => assert_eq!(tested.len(), 4),
+            Some(false) => assert_eq!(tested.len(), 1),
+            None => assert!(! tested.is_empty()),
+        }
+        Ok(())
+    }
+
+    /// Keys that violate the key version binding of RFC 9980
+    /// (Section 3.5) do not get new signatures.
+    ///
+    /// A v4 primary key using one of the algorithms of RFC 9980 makes
+    /// none, and a v4 subkey using one of them other than
+    /// ML-KEM-768+X25519 gets none.  We refuse before asking for a
+    /// password.  A v4 ML-KEM-768+X25519 subkey, and a v6 subkey
+    /// using any of them, get a binding signature of the primary
+    /// key's version without MD5, SHA-1 or RIPEMD-160 (Section 7.2).
+    ///
+    /// The subkeys are not keys (see `dummy_public_key`) and their
+    /// primary keys use a classic algorithm, so this part runs with
+    /// every backend.  The primary keys using an algorithm of RFC
+    /// 9980 require a backend that supports it to have a
+    /// self-signature, otherwise they have none.
+    #[test]
+    fn set_expiration_key_version_binding() -> openpgp::Result<()> {
+        use crate::op_verify::tests::{Passwords, password_cb};
+        use crate::policy::check_key_version_binding;
+        use crate::testdata::{
+            key_version_binding::{
+                ALGORITHMS,
+                FAST_SIGNATURE_ALGORITHMS,
+                tsk_with_subkey,
+                v4_cert_with_primary_key,
+                v4_primary_key_without_signature,
+            },
+            rfc9980::backend_has_rfc9980,
+        };
+        const RNP_ERROR_NO_SUITABLE_KEY: u32 =
+            crate::error::RNP_ERROR_NO_SUITABLE_KEY.as_u32();
+
+        // Subkeys.
+        let mut accepted = Vec::new();
+        for version in [4, 6] {
+            for algo in ALGORITHMS {
+                let what = format!("v{} {}", version, algo);
+                let (cert, fp) = tsk_with_subkey(version, algo)?;
+                let ctx = ctx_with_tsk(&cert)?;
+                let key = locate(ctx, &fp);
+                let r = unsafe { rnp_key_set_expiration(key, 200 * DAY) };
+                let r2 = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r2, RNP_SUCCESS);
+                let sigs = new_signatures(ctx, &cert);
+                if check_key_version_binding(version, algo, false).is_ok() {
+                    assert_eq!(r, RNP_SUCCESS, "{}", what);
+                    assert_eq!(sigs.len(), 1, "{}", what);
+                    assert_eq!(sigs[0].typ(), SignatureType::SubkeyBinding,
+                               "{}", what);
+                    check_self_signature(&sigs[0], version, &what);
+                    let subkey = cert.keys().subkeys().next().unwrap().key()
+                        .clone();
+                    sigs[0].clone().verify_subkey_binding(
+                        cert.primary_key().key(), cert.primary_key().key(),
+                        &subkey)?;
+                    assert_eq!(get_expiration(ctx, &fp), 200 * DAY,
+                               "{}", what);
+                    accepted.push((version, u8::from(algo)));
+                } else {
+                    assert_eq!(r, RNP_ERROR_NO_SUITABLE_KEY, "{}", what);
+                    assert!(sigs.is_empty(), "{}", what);
+                }
+                let r = unsafe { rnp_ffi_destroy(ctx) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+        }
+        assert_eq!(accepted, [(4, 35), (6, 30), (6, 31), (6, 32), (6, 33),
+                              (6, 34), (6, 35), (6, 36)]);
+
+        // Primary keys without a self-signature, with every backend.
+        for algo in ALGORITHMS {
+            let cert = v4_primary_key_without_signature(algo)?;
+            let ctx = ctx_with_certs(&[&cert]);
+            let key = locate(ctx, &cert.fingerprint());
+            let r = unsafe { rnp_key_set_expiration(key, 100 * DAY) };
+            assert_eq!(r, RNP_ERROR_NO_SUITABLE_KEY, "{}", algo);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+
+        // Protected primary keys with a self-signature.
+        let mut tested = 0;
+        for algo in FAST_SIGNATURE_ALGORITHMS {
+            if ! algo.is_supported() {
+                continue;
+            }
+            let cert = protect_cheaply(v4_cert_with_primary_key(algo)?,
+                                       "password");
+            let ctx = ctx_with_tsk(&cert)?;
+            let mut passwords =
+                Passwords { password: Some("password"), calls: 0 };
+            let r = unsafe {
+                crate::rnp_ffi_set_pass_provider(
+                    ctx, password_cb, &mut passwords as *mut _ as *mut c_void)
+            };
+            assert_eq!(r, RNP_SUCCESS);
+            let key = locate(ctx, &cert.fingerprint());
+            let r = unsafe { rnp_key_set_expiration(key, 100 * DAY) };
+            assert_eq!(r, RNP_ERROR_NO_SUITABLE_KEY, "{}", algo);
+            assert_eq!(passwords.calls, 0, "{}", algo);
+            assert!(new_signatures(ctx, &cert).is_empty(), "{}", algo);
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+            tested += 1;
+        }
+
+        // Make sure that we tested what we meant to test.
+        match backend_has_rfc9980() {
+            Some(true) => assert_eq!(tested, FAST_SIGNATURE_ALGORITHMS.len()),
+            Some(false) => assert_eq!(tested, 0),
+            None => (),
+        }
+        Ok(())
+    }
+
+    /// Exports a certificate like Thunderbird's
+    /// `export_pubkey_strip_sigs_uids`: the public certificate is
+    /// imported into a new context, found by its key ID, stripped of
+    /// its user IDs unless they are to be kept, and of the
+    /// signatures that are not self-signatures, and exported.
+    /// Returns `None` if the first export is empty.
+    fn export_like_thunderbird(ctx: *mut RnpContext, cert: &Cert,
+                               keep_userids: bool)
+                               -> Option<Vec<u8>>
+    {
+        use crate::userid::rnp_uid_handle_destroy;
+
+        let flags = RNP_KEY_EXPORT_SUBKEYS | RNP_KEY_EXPORT_PUBLIC;
+        let key = locate(ctx, &cert.fingerprint());
+        let exported = export_key(key, flags);
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        if exported.is_empty() {
+            return None;
+        }
+
+        let temp = new_ctx();
+        let (r, _) = import_keys(temp, &exported, RNP_LOAD_SAVE_PUBLIC_KEYS);
+        assert_eq!(r, RNP_SUCCESS);
+        let key = locate_by(temp, "keyid", &format!("{:X}", cert.keyid()));
+        assert!(! key.is_null());
+        if ! keep_userids {
+            let mut count: size_t = 0;
+            let r = unsafe { rnp_key_get_uid_count(key, &mut count) };
+            assert_eq!(r, RNP_SUCCESS);
+            for i in (0..count).rev() {
+                let mut uid: *mut RnpUserID = std::ptr::null_mut();
+                let r = unsafe { rnp_key_get_uid_handle_at(key, i, &mut uid) };
+                assert_eq!(r, RNP_SUCCESS);
+                let r = unsafe { rnp_uid_remove(key, uid) };
+                assert_eq!(r, RNP_SUCCESS);
+                let r = unsafe { rnp_uid_handle_destroy(uid) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+        }
+        remove_non_self_signatures(key);
+        let result = export_key(key, flags);
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_ffi_destroy(temp) };
+        assert_eq!(r, RNP_SUCCESS);
+        Some(result)
+    }
+
+    /// Thunderbird's export without the signatures of others, and
+    /// optionally without user IDs, of the certificates of RFC 9980,
+    /// Appendix A, certified by a third party.
+    ///
+    /// `rnp_uid_remove` and `rnp_key_remove_signatures` leave the
+    /// keys and their self-signatures as they are.  A v6 certificate
+    /// without user IDs is still valid: its direct key signature is
+    /// what RFC 9580 requires of it (Section 10.1.1).  The v4
+    /// certificate of A.2.1 has no direct key signature: without user
+    /// IDs, it is not exported, like a classic v4 certificate without
+    /// one.
+    #[test]
+    fn rfc9980_export_without_others_signatures() -> openpgp::Result<()> {
+        use openpgp::cert::{CertBuilder, CipherSuite};
+        use crate::testdata::rfc9980::VECTORS;
+
+        let certifier = CertBuilder::new()
+            .set_cipher_suite(CipherSuite::Cv25519)
+            .add_userid("certifier")
+            .generate()?.0;
+        let mut signer = certifier.primary_key().key().clone()
+            .parts_into_secret()?.into_keypair()?;
+        let mut certify = |cert: &Cert| -> openpgp::Result<Cert> {
+            let userid = cert.userids().next().unwrap().userid().clone();
+            let sig = userid.certify(&mut signer, cert,
+                                     SignatureType::GenericCertification,
+                                     None, None)?;
+            let cert = cert.clone().insert_packets(
+                vec![Packet::from(userid), sig.into()])?.0;
+            assert_eq!(cert.userids().next().unwrap().certifications().count(),
+                       1);
+            Ok(cert)
+        };
+
+        // What becomes of a classic v4 certificate without user IDs
+        // that, like that of A.2.1, has no direct key signature.
+        let classic = CertBuilder::new()
+            .set_cipher_suite(CipherSuite::Cv25519)
+            .add_userid("classic")
+            .add_transport_encryption_subkey()
+            .generate()?.0.strip_secret_key_material();
+        let classic = Cert::from_packets(classic.into_packets().filter(|p| {
+            ! matches!(p, Packet::Signature(sig)
+                       if sig.typ() == SignatureType::DirectKey)
+        }))?;
+        assert_eq!(classic.primary_key().self_signatures().count(), 0);
+        let a21 = VECTORS.iter().find(|v| v.section == "A.2.1").unwrap();
+        assert_eq!(a21.cert().primary_key().self_signatures().count(), 0);
+        let classic_exported = {
+            let ctx = ctx_with_certs(&[&classic]);
+            let data = export_like_thunderbird(ctx, &classic, false).unwrap();
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+            ! data.is_empty()
+        };
+
+        let certifier_public = certifier.clone().strip_secret_key_material();
+        for v in VECTORS {
+            let original = v.cert();
+            let cert = certify(&original)?;
+            let ctx = ctx_with_certs(&[&cert, &certifier_public]);
+            assert_eq!(stored_cert(ctx, &cert.fingerprint()).userids().next()
+                       .unwrap().certifications().count(), 1);
+            for keep_userids in [true, false] {
+                let what = format!("{} keep user IDs: {}", v.section,
+                                   keep_userids);
+                let data = if let Some(data) =
+                    export_like_thunderbird(ctx, &cert, keep_userids)
+                {
+                    data
+                } else {
+                    // A certificate whose self-signatures the backend
+                    // cannot verify is not exported, see rfc9980_export.
+                    assert!(! can_verify(v), "{}", what);
+                    continue;
+                };
+
+                // The certificate as it was, without the
+                // certification, and without user IDs unless they are
+                // kept.
+                let expected = original.clone()
+                    .retain_userids(|_| keep_userids)
+                    .into_packets()
+                    .collect::<Vec<_>>();
+                if v.version == 4 && ! keep_userids {
+                    // A v4 certificate without user IDs and without a
+                    // direct key signature is not exported, like a
+                    // classic one, see below.
+                    assert!(data.is_empty(), "{}", what);
+                    assert!(! classic_exported, "{}", what);
+                    continue;
+                }
+                assert_eq!(parse_packets(&data), expected, "{}", what);
+
+                // What Thunderbird sees when it imports it.
+                let ctx2 = new_ctx();
+                let (r, _) = import_keys(ctx2, &data,
+                                         RNP_LOAD_SAVE_PUBLIC_KEYS);
+                assert_eq!(r, RNP_SUCCESS, "{}", what);
+                let key = locate(ctx2, &cert.fingerprint());
+                let state = KeyState::of(key);
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+                let r = unsafe { rnp_ffi_destroy(ctx2) };
+                assert_eq!(r, RNP_SUCCESS);
+                assert!(! state.revoked, "{}", what);
+                assert_eq!(state.valid_till, u32::MAX as u64, "{}", what);
+                assert!(state.certify, "{}", what);
+                assert_eq!(state.primary_uid.is_some(), keep_userids,
+                           "{}", what);
+            }
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
         Ok(())
     }
 }
