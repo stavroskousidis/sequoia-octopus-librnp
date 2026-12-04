@@ -36,6 +36,15 @@
 #              interoperability test against the installed library, and
 #              rolls back to RNP and to Fedora's package
 #              (.github/packaging/README.md).
+#   thunderbird-rpm
+#              Fedora 45 container: makes the RFC 9980 patch series for
+#              Fedora's thunderbird package from the Thunderbird fork's
+#              commits and checks it against the recorded checksums in
+#              .github/packaging-thunderbird/, makes the source package
+#              from Fedora's with it, and runs its %prep: the series applies
+#              without fuzz, and the OpenPGP directories of the patched
+#              tree are those of the fork's commit. It builds no
+#              Thunderbird (.github/packaging-thunderbird/README.md).
 #
 # Not here: upstream's `deny` job (cargo deny with the configuration of
 # sequoia-pgp/common-ci), the Windows jobs, and the Thunderbird jobs.
@@ -415,6 +424,98 @@ jobs:
           rpm -q sequoia-octopus-librnp | tee "$RUNNER_TEMP/after"
           if grep -q rfc9980 "$RUNNER_TEMP/after"; then exit 1; fi
           python3 .github/packaging/smoke.py "$lib" any
+
+  thunderbird-rpm:
+    name: Fedora 45, Thunderbird patch series in Fedora's thunderbird
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install git-core rpm-build dnf-plugins-core patch cpio \
+            xz tar findutils diffutils
+      - uses: actions/checkout@v5
+      - name: Environment
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cat /etc/os-release
+          rpm -q rpm-build patch
+          git rev-parse HEAD
+          cat .github/packaging-thunderbird/series.env
+          df -h /
+      - name: The series is the Thunderbird fork's commits
+        run: |
+          . .github/packaging-thunderbird/series.env
+          tb="$RUNNER_TEMP/thunderbird-desktop"
+          git init -q "$tb"
+          git -C "$tb" remote add origin "https://github.com/$TB_REPOSITORY"
+          git -C "$tb" fetch -q --depth=50 --filter=blob:none origin "$TB_HEAD"
+          git -C "$tb" log --oneline "$TB_BASE~1..$TB_HEAD"
+          echo "--- the fork's pqc now (information)"
+          git ls-remote "https://github.com/$TB_REPOSITORY" refs/heads/pqc
+          sums="$GITHUB_WORKSPACE/.github/packaging-thunderbird/series.sha256"
+          .github/packaging-thunderbird/make-series.sh "$tb" "$RUNNER_TEMP/series"
+          # The patches made now are the recorded ones, byte for byte.
+          diff -u <(awk '{print $2}' "$sums") <(cd "$RUNNER_TEMP/series" && ls)
+          (cd "$RUNNER_TEMP/series" && sha256sum -c "$sums")
+          # The OpenPGP directories at TB_HEAD, to compare with the
+          # patched tree below.
+          git -C "$tb" sparse-checkout set mail/extensions/openpgp \
+            mail/locales/en-US/messenger/openpgp mail/test/browser/openpgp
+          git -C "$tb" checkout -q --detach "$TB_HEAD"
+      - name: Fedora's thunderbird
+        run: |
+          . .github/packaging-thunderbird/series.env
+          echo "--- thunderbird in Fedora 45 (information)"
+          dnf -q repoquery --queryformat '%{name}-%{evr}.%{arch} %{repoid}\n' thunderbird
+          latest=$(dnf -q repoquery --latest-limit=1 --arch x86_64 \
+            --queryformat '%{name}-%{version}-%{release}' thunderbird)
+          if [ "$latest" != "$FEDORA_NEVR" ]; then
+            echo "::warning::Fedora 45 now ships $latest; the series is made for $FEDORA_NEVR"
+          fi
+          mkdir -p "$RUNNER_TEMP/fedora"
+          cd "$RUNNER_TEMP/fedora"
+          dnf -y --enable-repo=fedora-source --enable-repo=updates-source \
+            download --source "$FEDORA_NEVR"
+          ls -l
+      - name: Make the source package with the series
+        run: |
+          srpm=$(.github/packaging-thunderbird/make-srpm.sh \
+            "$RUNNER_TEMP"/fedora/thunderbird-*.src.rpm "$RUNNER_TEMP/make" \
+            "$RUNNER_TEMP/series")
+          echo "$srpm"
+          rpm -qp --qf '%{name}-%{version}-%{release}\n' "$srpm" | tee "$RUNNER_TEMP/nevr"
+          grep -qx 'thunderbird-161\.0-1\.rfc9980\.fc45' "$RUNNER_TEMP/nevr"
+          rpm -qpl "$srpm" | grep -E '^(rfc9980-|thunderbird\.spec$)'
+          rpm -qp --changelog "$srpm" | head -8
+          mv "$srpm" "$RUNNER_TEMP/"
+          rm -rf "$RUNNER_TEMP/make" "$RUNNER_TEMP/fedora"
+      - name: Its %prep applies the series without fuzz
+        run: |
+          top="$RUNNER_TEMP/prep"
+          rpm -i --define "_topdir $top" "$RUNNER_TEMP"/thunderbird-*.rfc9980.*.src.rpm
+          rpmbuild -bp --nodeps --define "_topdir $top" "$top/SPECS/thunderbird.spec" \
+            2>&1 | tee "$RUNNER_TEMP/prep.log"
+          echo "--- patch output for the series"
+          awk '/Patch #900/ {on = 1} on && /rm -f \.mozconfig/ {exit} on' \
+            "$RUNNER_TEMP/prep.log" | tee "$RUNNER_TEMP/series.log"
+          grep -c '^Patch #90[0-3] ' "$RUNNER_TEMP/series.log" | grep -qx 4
+          # patch's own output, not the traced command lines (+ ...).
+          if grep -vE '^\+ ' "$RUNNER_TEMP/series.log" | grep -nE 'fuzz|offset|Hunk|FAILED|reject'; then
+            echo "::error::patch reported fuzz, offsets or failures"; exit 1
+          fi
+      - name: The patched OpenPGP directories are the fork's
+        run: |
+          comm=$(dirname "$(dirname "$(dirname "$(find "$RUNNER_TEMP/prep" -path '*/comm/mail/config/version.txt' -print -quit)")")")
+          echo "$comm"
+          cat "$comm/mail/config/version.txt"
+          tb="$RUNNER_TEMP/thunderbird-desktop"
+          for d in mail/extensions/openpgp mail/locales/en-US/messenger/openpgp \
+                   mail/test/browser/openpgp; do
+            diff -r "$tb/$d" "$comm/$d"
+            echo "$d: $(find "$comm/$d" -type f | wc -l) files, the same as at the fork's commit"
+          done
 
   codespell:
     name: codespell

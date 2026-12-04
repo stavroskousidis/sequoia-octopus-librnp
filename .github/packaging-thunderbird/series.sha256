@@ -1,0 +1,4 @@
+e684a932814d05006bad29c64b3fec5c4cf5a838635fa95c12417885f34453d8  rfc9980-0001-X1a-import-v6-OpenPGP-keys-whose-primary-key-algorit.patch
+c8401c694c2c021e4a67b4b6c088dc495d2da5b8475779a95c7f93a7214a30bd  rfc9980-0002-X1b-display-v6-fingerprints-post-quantum-key-sizes-a.patch
+c85626a2845b4f446ce8fab84ccba589de9a274d30341e8f699d736250d005e7  rfc9980-0003-X1c-encrypt-to-post-quantum-subkeys-by-capability-ex.patch
+e30c5f19ce6e8ec4e5ab3083606ccb58543bd80b785ea726227f195631a08a7b  rfc9980-0004-X2-generate-post-quantum-keys-in-the-key-wizard-by-c.patch
