@@ -22,6 +22,10 @@
 #              .github/sequoia-probe/expected-cells-openssl.txt. The probe
 #              is fork-only as well; its master copy is
 #              analysis/tools/sequoia-probe in stavroskousidis/pqc-octopus.
+#   interop    Fedora 45 container: the Octopus (crypto-openssl) and sq make
+#              keys of RFC 9980 for each other and sign, verify, encrypt and
+#              decrypt in both directions, with sq built from crates.io and
+#              with Fedora 45's sq (.github/interop/README.md).
 #
 # Not here: upstream's `deny` job (cargo deny with the configuration of
 # sequoia-pgp/common-ci), the Windows jobs, and the Thunderbird jobs.
@@ -235,6 +239,50 @@ jobs:
         run: |
           python3 check-cells.py expected-cells-openssl.txt \
             "$RUNNER_TEMP/probe-output.txt"
+
+  interop:
+    name: Fedora 45, interoperability with sq, crypto-openssl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: quay.io/fedora/fedora:45
+    env:
+      # The sq whose results count: built from crates.io with its own
+      # Cargo.lock and sequoia-openpgp's OpenSSL backend, as the Octopus.
+      SQ_VERSION: 1.5.1
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf -y install git-core rust cargo gcc clang clang-devel llvm-devel \
+            pkgconf-pkg-config openssl openssl-devel sqlite-devel capnproto \
+            binutils python3 sequoia-sq
+      - uses: actions/checkout@v5
+      - name: Environment
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cat /etc/os-release
+          rpm -q rust cargo openssl-libs openssl-devel sequoia-sq
+          rustc --version
+          openssl version
+          git rev-parse HEAD
+      - name: Build the Octopus
+        run: |
+          cargo build --no-default-features --features crypto-openssl
+          git diff --exit-code Cargo.lock
+      - name: Build sq
+        run: |
+          cargo install --locked --root "$RUNNER_TEMP/sq" \
+            --no-default-features --features crypto-openssl \
+            "sequoia-sq@$SQ_VERSION"
+          "$RUNNER_TEMP/sq/bin/sq" version
+      - name: Interoperability with sq
+        run: |
+          python3 .github/interop/sq_interop.py \
+            target/debug/libsequoia_octopus_librnp.so "$RUNNER_TEMP/sq/bin/sq"
+      - name: Interoperability with Fedora 45's sq
+        run: |
+          sq version
+          python3 .github/interop/sq_interop.py \
+            target/debug/libsequoia_octopus_librnp.so /usr/bin/sq
 
   codespell:
     name: codespell
