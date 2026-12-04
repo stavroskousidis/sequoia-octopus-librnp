@@ -1,0 +1,37 @@
+# Temporary, removed before review: reads Fedora 45's thunderbird source
+# package for work package P1b.
+name: P1b explore
+on:
+  push:
+    branches: [agent/P1b-thunderbird-patch]
+permissions:
+  contents: read
+jobs:
+  explore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Fedora's thunderbird
+        run: |
+          dnf -y install dnf-plugins-core rpm-build cpio xz tar
+          df -h /
+          dnf -q repoquery --latest-limit=1 --queryformat '%{name}-%{evr}.%{arch} %{repoid}\n' thunderbird
+          dnf -q repoquery --queryformat '%{name}-%{evr}.%{arch} %{repoid}\n' thunderbird
+          mkdir -p /tmp/tb && cd /tmp/tb
+          dnf -y --enable-repo=fedora-source --enable-repo=updates-source download --source thunderbird
+          ls -l
+          rpm -qpl thunderbird-*.src.rpm
+          rpm2cpio thunderbird-*.src.rpm | cpio -id '*.spec' '*.patch' '*.diff'
+          echo "=== SPEC"
+          cat thunderbird.spec
+          echo "=== END SPEC"
+          for f in *.patch *.diff; do [ -e "$f" ] || continue; echo "=== $f"; head -20 "$f" | grep -E '^(\+\+\+|---|diff)'; done
+          rpm2cpio thunderbird-*.src.rpm | cpio -id 'thunderbird-*.source.tar.xz'
+          ls -l
+          tar -tJf thunderbird-*.source.tar.xz | head -5
+          tar -tJf thunderbird-*.source.tar.xz | grep -E '^[^/]+/comm/mail/extensions/openpgp/content/modules/RNP.sys.mjs$|^[^/]+/comm/mail/config/version' 
+          tar -xJf thunderbird-*.source.tar.xz --wildcards '*/comm/mail/config/version.txt' '*/comm/mail/extensions/openpgp/content/modules/RNP.sys.mjs' '*/sourcestamp.txt' '*/comm/sourcestamp.txt' || true
+          find . -name version.txt -exec cat {} \;
+          find . -name sourcestamp.txt -exec sh -c 'echo {}; cat {}' \;
+          find . -name RNP.sys.mjs -exec sha256sum {} \;
