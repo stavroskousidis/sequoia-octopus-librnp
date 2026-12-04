@@ -338,9 +338,9 @@ jobs:
             download --source sequoia-octopus-librnp
           dnf -y download --arch x86_64 sequoia-octopus-librnp
           ls -l
-          rpm2cpio sequoia-octopus-librnp-*.src.rpm | cpio -id '*.spec'
-          echo "--- Fedora's sequoia-octopus-librnp.spec"
-          cat sequoia-octopus-librnp.spec
+          rpm2cpio rust-sequoia-octopus-librnp-*.src.rpm | cpio -id "*.spec"
+          echo "--- Fedora's rust-sequoia-octopus-librnp.spec"
+          cat rust-sequoia-octopus-librnp.spec
       - name: Sources
         run: |
           .github/packaging/make-sources.sh "$RUNNER_TEMP/SOURCES" \
