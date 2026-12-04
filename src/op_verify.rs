@@ -2701,7 +2701,7 @@ pub(crate) mod tests {
     }
 
     /// What the interface reports about a decryption.
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     struct DecryptionInfo {
         /// What rnp_op_verify_execute returned.
         status: RnpResult,
@@ -3423,6 +3423,115 @@ pub(crate) mod tests {
         // modifications of each message, and three more of A.2.3.
         if let Some(has) = backend_has_rfc9980() {
             assert_eq!(tested, if has { 6 * 6 + 3 } else { 0 },
+                       "{}", openpgp::crypto::backend());
+        }
+        Ok(())
+    }
+
+    /// A PKESK packet using an algorithm that we do not know does no
+    /// harm: the messages of RFC 9980, Appendix A, with a PKESK
+    /// packet of the same version using algorithm ID 37 before or
+    /// after their own, are decrypted as without it, and the unknown
+    /// recipient is listed.  ID 37 is not assigned by RFC 9580 or RFC
+    /// 9980; draft-ietf-openpgp-nist-bp-comp would assign it.
+    ///
+    /// With a cryptographic backend that does not support the
+    /// algorithms, the messages are not decrypted with or without
+    /// the packet.
+    #[test]
+    fn rfc9980_unknown_algorithm_pkesk() -> openpgp::Result<()> {
+        use openpgp::types::PublicKeyAlgorithm;
+        use crate::testdata::rfc9980::*;
+
+        let ok = RNP_SUCCESS.as_u32();
+
+        // A PKESK packet of the given version using algorithm ID 37,
+        // addressed to a key that is not there (RFC 9580, Sections
+        // 5.1.1 and 5.1.2).  The algorithm-specific fields are a few
+        // octets.
+        fn unknown_pkesk(version: u8) -> (openpgp::Packet, String) {
+            let mut body = vec![version];
+            let keyid = if version == 6 {
+                // The size of the key version and the fingerprint,
+                // the key version, and the fingerprint, whose first
+                // eight octets are the key ID.
+                body.extend_from_slice(&[33, 6]);
+                body.extend_from_slice(&[0xab; 32]);
+                "ABABABABABABABAB"
+            } else {
+                body.extend_from_slice(&[0xcd; 8]);
+                "CDCDCDCDCDCDCDCD"
+            };
+            body.push(37);
+            body.extend_from_slice(&[0x00, 0x08, 0xff, 1, 2, 3, 4]);
+
+            let mut packet = vec![0xc0 | 1, body.len() as u8];
+            packet.extend_from_slice(&body);
+            let p = openpgp::Packet::from_bytes(&packet).unwrap();
+            match &p {
+                openpgp::Packet::PKESK(pkesk) => {
+                    assert_eq!(pkesk.version(), version);
+                    assert_eq!(pkesk.pk_algo(),
+                               PublicKeyAlgorithm::Unknown(37));
+                }
+                p => panic!("unexpected packet: {:?}", p),
+            }
+            (p, keyid.into())
+        }
+
+        let mut tested = 0;
+        let mut decrypted = 0;
+        for m in MESSAGES {
+            let v = m.key();
+            let ctx = ctx_with_certs(&[&Cert::from_bytes(v.tsk)?]);
+            let (unknown, keyid) = unknown_pkesk(m.pkesk_version);
+            let unknown_recipient = (keyid, "unknown".to_string());
+
+            let original = decryption_info(ctx, m.message, None);
+            if original.status == ok {
+                assert_eq!(original.output, SIGNED_DATA, "{}", m.section);
+                decrypted += 1;
+            }
+            assert_eq!(original.recipients.len(), 1, "{}", m.section);
+
+            for before in [true, false] {
+                let pile = openpgp::PacketPile::from_bytes(m.message)?;
+                let mut packets: Vec<openpgp::Packet> =
+                    pile.into_children().collect();
+                assert!(matches!(packets[0], openpgp::Packet::PKESK(_)));
+                assert!(matches!(packets[1], openpgp::Packet::SEIP(_)));
+                packets.insert(if before { 0 } else { 1 }, unknown.clone());
+                let message =
+                    openpgp::PacketPile::from(packets).to_vec()?;
+
+                let mut expected = original.clone();
+                if before {
+                    expected.recipients.insert(0, unknown_recipient.clone());
+                } else {
+                    expected.recipients.push(unknown_recipient.clone());
+                }
+                for flags in [None, Some(RNP_VERIFY_REQUIRE_ALL_SIGS)] {
+                    let mut expected = expected.clone();
+                    if flags.is_some() {
+                        let o = decryption_info(ctx, m.message, flags);
+                        expected.status = o.status;
+                        expected.signatures = o.signatures;
+                    }
+                    assert_eq!(decryption_info(ctx, &message, flags),
+                               expected,
+                               "{}, unknown PKESK {}, {:?}", m.section,
+                               if before { "before" } else { "after" },
+                               flags);
+                }
+                tested += 1;
+            }
+            rnp_try!(rnp_ffi_destroy(ctx));
+        }
+
+        assert_eq!(tested, 2 * 6);
+        // Make sure that we decrypted where we know that we can.
+        if let Some(has) = backend_has_rfc9980() {
+            assert_eq!(decrypted, if has { 6 } else { 0 },
                        "{}", openpgp::crypto::backend());
         }
         Ok(())
