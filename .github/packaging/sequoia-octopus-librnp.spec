@@ -26,6 +26,12 @@
 # Upstream's version in Cargo.toml.
 %global upstream_version 1.11.1
 
+# As in Fedora's package: librnp.so is loaded by Thunderbird by its path,
+# it is not a library that other packages link against, so it provides no
+# soname.
+%global tb_plugindir %{_libdir}/thunderbird
+%global __provides_exclude_from ^%{tb_plugindir}/.*\\.so$
+
 Name:           sequoia-octopus-librnp
 # A snapshot after the upstream release: sorts after Fedora's
 # 1.11.1-N and before any 1.11.2 or later.
@@ -33,10 +39,35 @@ Version:        %{upstream_version}^%{snapdate}git%{shortcommit}
 Release:        1.rfc9980%{?dist}
 Summary:        Sequoia-based OpenPGP backend for Thunderbird, with RFC 9980
 
-# The Octopus: LGPL-2.0-or-later. The rest: the bundled crates, as in
-# LICENSE.dependencies (cargo-license output for Linux, crypto-openssl,
-# without development dependencies).
-License:        LGPL-2.0-or-later AND ((Apache-2.0 OR MIT) AND BSD-3-Clause) AND ((MIT OR Apache-2.0) AND Unicode-3.0) AND (0BSD OR MIT OR Apache-2.0) AND (Apache-2.0 AND ISC) AND (Apache-2.0 OR BSL-1.0) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR MIT) AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND (BSD-2-Clause OR Apache-2.0 OR MIT) AND (CC0-1.0 OR MIT-0 OR Apache-2.0) AND (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)) AND (ISC AND (Apache-2.0 OR ISC)) AND (MIT AND (MIT OR Apache-2.0)) AND (MIT OR Apache-2.0 OR Zlib) AND (MIT OR Apache-2.0) AND (MIT OR LGPL-3.0-or-later) AND (MIT OR Zlib OR Apache-2.0) AND (Unlicense OR MIT) AND (Zlib OR Apache-2.0 OR MIT) AND Apache-2.0 AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0
+# The Octopus: LGPL-2.0-or-later. The rest: the bundled crates, from the
+# license summary that %%cargo_license_summary prints in %%build (Linux,
+# crypto-openssl, without development dependencies). The CI job compares
+# that summary with license-summary.txt in this directory, so that a
+# change of Cargo.lock that brings a new license makes the job fail until
+# this field and the file are updated.
+License:        %{shrink:
+    LGPL-2.0-or-later AND
+    Apache-2.0 AND
+    BSD-3-Clause AND
+    BSL-1.0 AND
+    CDLA-Permissive-2.0 AND
+    ISC AND
+    MIT AND
+    MPL-2.0 AND
+    Unicode-3.0 AND
+    (0BSD OR MIT OR Apache-2.0) AND
+    (Apache-2.0 OR BSL-1.0) AND
+    (Apache-2.0 OR ISC) AND
+    (Apache-2.0 OR ISC OR MIT) AND
+    (Apache-2.0 OR ISC OR MIT-0) AND
+    (Apache-2.0 OR MIT) AND
+    (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND
+    (BSD-2-Clause OR Apache-2.0 OR MIT) AND
+    (MIT OR Apache-2.0 OR LGPL-2.1-or-later) AND
+    (MIT OR LGPL-3.0-or-later) AND
+    (MIT OR Zlib OR Apache-2.0) AND
+    (Unlicense OR MIT)
+}
 URL:            https://github.com/stavroskousidis/sequoia-octopus-librnp/tree/pqc
 Source0:        %{name}-%{shortcommit}.tar.gz
 Source1:        %{name}-%{shortcommit}-vendor.tar.xz
@@ -45,6 +76,9 @@ BuildRequires:  cargo-rpm-macros >= 26
 BuildRequires:  gcc
 BuildRequires:  clang-devel
 BuildRequires:  capnproto
+# bzip2-sys links the system's libbz2 when pkg-config finds it, instead of
+# compiling its bundled copy.
+BuildRequires:  pkgconfig(bzip2)
 BuildRequires:  pkgconfig(openssl)
 BuildRequires:  pkgconfig(sqlite3)
 
@@ -83,7 +117,7 @@ project; without it, Thunderbird refuses them as before.
 %install
 # %%cargo_build builds with the profile `rpm` (cargo-rpm-macros 26).
 install -Dpm 0755 target/rpm/libsequoia_octopus_librnp.so \
-    %{buildroot}%{_libdir}/thunderbird/librnp.so
+    %{buildroot}%{tb_plugindir}/librnp.so
 
 %if %{with check}
 %check
@@ -95,7 +129,7 @@ install -Dpm 0755 target/rpm/libsequoia_octopus_librnp.so \
 %license LICENSE.dependencies
 %license cargo-vendor.txt
 %doc README.md NEWS
-%{_libdir}/thunderbird/librnp.so
+%{tb_plugindir}/librnp.so
 
 %changelog
 * Fri Dec 04 2026 Stavros Kousidis <fluppe2@users.noreply.github.com>

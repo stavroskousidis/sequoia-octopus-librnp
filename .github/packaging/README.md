@@ -16,7 +16,11 @@ Fedora 45 package that takes the place of Fedora's own
 - the Rust crates bundled from `Cargo.lock` (Source1), because the branch
   requires `sequoia-openpgp` 2.5.1 and Fedora 45 ships 2.4.2;
 - feature `crypto-openssl`, the shipping configuration; `%check` runs the
-  unit tests with it.
+  unit tests with it;
+- as in Fedora's package, `librnp.so` provides no soname, and the system's
+  `libbz2` is linked instead of the copy bundled in `bzip2-sys`;
+- the `License:` field from the license summary that
+  `%cargo_license_summary` prints, recorded in `license-summary.txt`.
 
 Build in a Fedora 45 system or container, from the top of a clean checkout
 of the commit to package:
@@ -36,11 +40,15 @@ The CI job `rpm` does this on every pull request into `pqc` and then:
 | Step | What it shows |
 |---|---|
 | Fedora's own packages | prints Fedora's spec and the capabilities and files of `thunderbird`, `thunderbird-librnp-rnp` and `sequoia-octopus-librnp` (information) |
-| Compare with Fedora's package | `check-package.py`: ours is newer, has every file of Fedora's outside the documentation, provides every capability of Fedora's, conflicts with and obsoletes the same |
+| The license summary is the recorded one | the summary of this build equals `license-summary.txt`; if a change of `Cargo.lock` brings a new license, update that file and the `License:` field together |
+| Compare with Fedora's package | `check-package.py`: ours is newer, has every file of Fedora's outside the documentation, provides, conflicts with and obsoletes the same capabilities |
 | Swap RNP for this package | Thunderbird and RNP from Fedora, then `dnf swap thunderbird-librnp-rnp <our rpm>`; `rpm -V`; `smoke.py`: the installed `librnp.so` is the Octopus and reports the seven algorithms of RFC 9980 as supported |
 | Interoperability | `.github/interop/sq_interop.py` against the installed library, with Fedora 45's `sq` |
 | Roll back to RNP | `dnf swap sequoia-octopus-librnp thunderbird-librnp-rnp`; the file belongs to RNP's package again and is not the Octopus |
 | Upgrade and back | Fedora's Octopus, `dnf upgrade <our rpm>`, then `dnf distro-sync sequoia-octopus-librnp` back to Fedora's |
+
+In a pull request, GitHub checks out its test merge of the pull request
+into `pqc`, so the commit in the package's version is that merge commit.
 
 What the job does not show: Thunderbird itself with the installed package
 (the Thunderbird job tests Mozilla's build with the library of the branch);

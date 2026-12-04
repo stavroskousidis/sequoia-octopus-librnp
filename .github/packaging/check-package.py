@@ -6,9 +6,10 @@
 #
 #   - ours is newer (dnf upgrades Fedora's to ours, and `dnf distro-sync`
 #     goes back);
-#   - every file of Fedora's outside /usr/share/doc and /usr/share/licenses
-#     is in ours, at the same path;
-#   - every capability Fedora's provides is provided by ours (by name;
+#   - every file of Fedora's outside /usr/share/doc, /usr/share/licenses
+#     and /usr/lib/.build-id (which differs with every build) is in ours,
+#     at the same path;
+#   - ours provides the same capabilities as Fedora's (by name;
 #     bundled(...) and the package's own name are left out);
 #   - ours conflicts with and obsoletes the same packages.
 #
@@ -48,7 +49,8 @@ def files(path):
                          capture_output=True, text=True).stdout
     return {line for line in out.splitlines()
             if line and not line.startswith(("/usr/share/doc/",
-                                             "/usr/share/licenses/"))}
+                                             "/usr/share/licenses/",
+                                             "/usr/lib/.build-id"))}
 
 
 def main():
@@ -73,14 +75,12 @@ def main():
     for missing in sorted(f_files - o_files):
         failures.append(f"Fedora's file {missing} is not in ours")
 
-    for tag, rule in (("provides", "subset"), ("conflicts", "equal"),
+    for tag, rule in (("provides", "equal"), ("conflicts", "equal"),
                       ("obsoletes", "equal"), ("requires", "info")):
         o = names(deps(ours, tag), o_name)
         f = names(deps(fedora, tag), f_name)
         print(f"{tag}, Fedora's: {sorted(f)}")
         print(f"{tag}, ours:     {sorted(o)}")
-        if rule == "subset" and not f <= o:
-            failures.append(f"{tag} missing in ours: {sorted(f - o)}")
         if rule == "equal" and f != o:
             failures.append(f"{tag} differ: Fedora's only {sorted(f - o)}, "
                             f"ours only {sorted(o - f)}")

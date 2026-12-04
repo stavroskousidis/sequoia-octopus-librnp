@@ -354,9 +354,18 @@ jobs:
           dnf -y builddep "${defines[@]}" "$spec"
           rpmbuild -ba "${defines[@]}" \
             --define "_topdir $RUNNER_TEMP/rpmbuild" \
-            --define "_sourcedir $RUNNER_TEMP/SOURCES" "$spec"
+            --define "_sourcedir $RUNNER_TEMP/SOURCES" "$spec" \
+            2>&1 | tee "$RUNNER_TEMP/rpmbuild.log"
           find "$RUNNER_TEMP/rpmbuild/RPMS" "$RUNNER_TEMP/rpmbuild/SRPMS" \
             -name '*.rpm' -print
+      - name: The license summary is the recorded one
+        # A new license among the bundled crates must reach the spec's
+        # License field: update it and license-summary.txt together.
+        run: |
+          sed -n '/### BEGIN LICENSE SUMMARY ###/,/###  END LICENSE SUMMARY  ###/p' \
+            "$RUNNER_TEMP/rpmbuild.log" | sed '1d;$d' > "$RUNNER_TEMP/license-summary.txt"
+          test -s "$RUNNER_TEMP/license-summary.txt"
+          diff -u .github/packaging/license-summary.txt "$RUNNER_TEMP/license-summary.txt"
       - name: rpmlint (information)
         run: |
           rpmlint "$RUNNER_TEMP"/rpmbuild/RPMS/*/*.rpm \
