@@ -497,6 +497,15 @@ pub mod key_version_binding {
     pub fn cert_with_subkey(version: u8, algo: PublicKeyAlgorithm)
                             -> Result<(Cert, Fingerprint)>
     {
+        let (cert, fp) = tsk_with_subkey(version, algo)?;
+        Ok((cert.strip_secret_key_material(), fp))
+    }
+
+    /// Like `cert_with_subkey`, but the primary key has its secret
+    /// key material.
+    pub fn tsk_with_subkey(version: u8, algo: PublicKeyAlgorithm)
+                           -> Result<(Cert, Fingerprint)>
+    {
         let builder = CertBuilder::new().add_userid(USERID);
         let builder = match version {
             4 => builder.set_profile(Profile::RFC4880)?,
@@ -535,7 +544,7 @@ pub mod key_version_binding {
         assert_eq!(cert.keys().count(), 2);
         assert_eq!(cert.keys().subkeys().next().unwrap()
                    .self_signatures().count(), 1);
-        Ok((cert.strip_secret_key_material(), fp))
+        Ok((cert, fp))
     }
 
     /// Returns a v4 primary key using the given algorithm, and a user
