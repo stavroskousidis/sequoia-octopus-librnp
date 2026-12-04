@@ -501,7 +501,8 @@ jobs:
           awk '/Patch #900/ {on = 1} on && /rm -f \.mozconfig/ {exit} on' \
             "$RUNNER_TEMP/prep.log" | tee "$RUNNER_TEMP/series.log"
           grep -c '^Patch #90[0-3] ' "$RUNNER_TEMP/series.log" | grep -qx 4
-          if grep -nE 'fuzz|offset|Hunk|FAILED|reject' "$RUNNER_TEMP/series.log"; then
+          # patch's own output, not the traced command lines (+ ...).
+          if grep -vE '^\+ ' "$RUNNER_TEMP/series.log" | grep -nE 'fuzz|offset|Hunk|FAILED|reject'; then
             echo "::error::patch reported fuzz, offsets or failures"; exit 1
           fi
       - name: The patched OpenPGP directories are the fork's
