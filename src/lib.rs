@@ -610,8 +610,7 @@ impl RnpContext {
             if let Some(pw) = self.request_password(Some(&rnp_key), reason) {
                 key = Key::<UnspecifiedParts, UnspecifiedRole>::from(rnp_key)
                     .parts_into_secret()?;
-                let k = key.clone();
-                key.secret_mut().decrypt_in_place(&k, &pw)
+                self.decrypt_secret_in_place(&mut key, &pw)
                     .map_err(|_| Error::BadPassword)?;
                 t!("Key decrypted successfully")
             } else {
@@ -621,6 +620,30 @@ impl RnpContext {
             t!("Key is not encrypted, nothing to do");
         }
         Ok(key)
+    }
+
+    /// Decrypts the secret key material of the key using the
+    /// password.
+    ///
+    /// The policy is asked about the S2K before a key is derived from
+    /// the password.  The S2K's parameters come with the key, which
+    /// may come from anyone, and the policy refuses those that make
+    /// deriving a key unreasonably costly, for instance Argon2 with
+    /// too much memory (CVE-2026-115837 of sequoia-openpgp).  Then
+    /// the key is not decrypted, whatever the password.
+    pub fn decrypt_secret_in_place(&self,
+                                   key: &mut Key<SecretParts, UnspecifiedRole>,
+                                   password: &Password)
+                                   -> openpgp::Result<()>
+    {
+        rnp_function!(RnpContext::decrypt_secret_in_place, TRACE);
+        let k = key.clone();
+        key.secret_mut()
+            .decrypt_in_place_with_policy(&k, password, &*self.policy())
+            .map_err(|e| {
+                t!("Decrypting {} failed: {}", k.fingerprint(), e);
+                e
+            })
     }
 
     /// Returns false iff the key has not been unlocked.
@@ -653,8 +676,7 @@ impl RnpContext {
                 .or_else(|| self.request_password(
                     None, RnpPasswordFor::Unlock))
             {
-                let k = key.clone();
-                key.secret_mut().decrypt_in_place(&k, &pw)
+                self.decrypt_secret_in_place(&mut key, &pw)
                     .map_err(|_| Error::BadPassword)?;
             } else {
                 return Err(anyhow::anyhow!("no password given"));
