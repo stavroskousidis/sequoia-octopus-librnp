@@ -28,6 +28,14 @@
 #              keys of RFC 9980 for each other and sign, verify, encrypt and
 #              decrypt in both directions, with sq built from crates.io and
 #              with Fedora 45's sq (.github/interop/README.md).
+#   rpm        Fedora 45 container: builds the Fedora package of the
+#              Octopus from .github/packaging/ with rpmbuild (bundled
+#              crates, crypto-openssl, the unit tests in %check), compares
+#              it with Fedora's own sequoia-octopus-librnp, installs it in
+#              place of Thunderbird's RNP with `dnf swap`, runs the
+#              interoperability test against the installed library, and
+#              rolls back to RNP and to Fedora's package
+#              (.github/packaging/README.md).
 #
 # Not here: upstream's `deny` job (cargo deny with the configuration of
 # sequoia-pgp/common-ci), the Windows jobs, and the Thunderbird jobs.
@@ -289,6 +297,111 @@ jobs:
           sq version
           python3 .github/interop/sq_interop.py \
             target/debug/libsequoia_octopus_librnp.so /usr/bin/sq
+
+  rpm:
+    name: Fedora 45, RPM package, install and rollback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf -y install git-core rust cargo rpm-build rpmdevtools \
+            cargo-rpm-macros dnf-plugins-core python3 python3-rpm cpio \
+            rpmlint sequoia-sq
+      - uses: actions/checkout@v5
+      - name: Environment
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cat /etc/os-release
+          rpm -q rust cargo cargo-rpm-macros rpm-build openssl-libs \
+            sequoia-sq
+          git rev-parse HEAD
+      - name: Fedora's own packages (information)
+        run: |
+          mkdir -p "$RUNNER_TEMP/fedora"
+          cd "$RUNNER_TEMP/fedora"
+          dnf -q repoquery --latest-limit=1 \
+            --queryformat '%{name}-%{evr}.%{arch} %{repoid}\n' \
+            thunderbird thunderbird-librnp-rnp sequoia-octopus-librnp
+          for p in thunderbird thunderbird-librnp-rnp sequoia-octopus-librnp; do
+            for t in provides requires conflicts obsoletes; do
+              echo "--- $p, $t"
+              dnf -q repoquery --latest-limit=1 --"$t" "$p"
+            done
+            echo "--- $p, files"
+            dnf -q repoquery --latest-limit=1 -l "$p" | grep -v '^/usr/share/' || true
+          done
+          dnf -q download --source sequoia-octopus-librnp
+          dnf -q download --arch x86_64 sequoia-octopus-librnp
+          rpm2cpio sequoia-octopus-librnp-*.src.rpm | cpio -id '*.spec'
+          echo "--- Fedora's sequoia-octopus-librnp.spec"
+          cat sequoia-octopus-librnp.spec
+      - name: Sources
+        run: |
+          .github/packaging/make-sources.sh "$RUNNER_TEMP/SOURCES" \
+            > "$RUNNER_TEMP/defines"
+          cat "$RUNNER_TEMP/defines"
+          ls -l "$RUNNER_TEMP/SOURCES"
+      - name: Build the package
+        run: |
+          mapfile -t defines < "$RUNNER_TEMP/defines"
+          spec=.github/packaging/sequoia-octopus-librnp.spec
+          dnf -y builddep "${defines[@]}" "$spec"
+          rpmbuild -ba "${defines[@]}" \
+            --define "_topdir $RUNNER_TEMP/rpmbuild" \
+            --define "_sourcedir $RUNNER_TEMP/SOURCES" "$spec"
+          find "$RUNNER_TEMP/rpmbuild/RPMS" "$RUNNER_TEMP/rpmbuild/SRPMS" \
+            -name '*.rpm' -print
+      - name: rpmlint (information)
+        run: |
+          rpmlint "$RUNNER_TEMP"/rpmbuild/RPMS/*/*.rpm \
+            "$RUNNER_TEMP"/rpmbuild/SRPMS/*.rpm || true
+      - name: Compare with Fedora's package
+        run: |
+          ours=$(ls "$RUNNER_TEMP"/rpmbuild/RPMS/x86_64/sequoia-octopus-librnp-[0-9]*.rpm)
+          fedora=$(ls "$RUNNER_TEMP"/fedora/sequoia-octopus-librnp-[0-9]*.x86_64.rpm)
+          python3 .github/packaging/check-package.py "$ours" "$fedora"
+      - name: Install Thunderbird with RNP
+        run: |
+          dnf -y install thunderbird thunderbird-librnp-rnp
+          rpm -q thunderbird thunderbird-librnp-rnp
+      - name: Swap RNP for this package
+        run: |
+          ours=$(ls "$RUNNER_TEMP"/rpmbuild/RPMS/x86_64/sequoia-octopus-librnp-[0-9]*.rpm)
+          dnf -y swap thunderbird-librnp-rnp "$ours"
+          rpm -q thunderbird sequoia-octopus-librnp
+          if rpm -q thunderbird-librnp-rnp; then exit 1; fi
+          rpm -V sequoia-octopus-librnp
+          lib=$(rpm -ql sequoia-octopus-librnp | grep '/librnp\.so$')
+          echo "$lib" > "$RUNNER_TEMP/lib-path"
+          ldd "$lib"
+          python3 .github/packaging/smoke.py "$lib" octopus
+      - name: Interoperability with Fedora 45's sq, installed library
+        run: |
+          python3 .github/interop/sq_interop.py "$(cat "$RUNNER_TEMP/lib-path")" /usr/bin/sq
+      - name: Roll back to RNP
+        run: |
+          dnf -y swap sequoia-octopus-librnp thunderbird-librnp-rnp
+          rpm -q thunderbird thunderbird-librnp-rnp
+          if rpm -q sequoia-octopus-librnp; then exit 1; fi
+          rpm -qf "$(cat "$RUNNER_TEMP/lib-path")"
+          python3 .github/packaging/smoke.py "$(cat "$RUNNER_TEMP/lib-path")" rnp
+      - name: Upgrade Fedora's Octopus to this package, and back
+        run: |
+          ours=$(ls "$RUNNER_TEMP"/rpmbuild/RPMS/x86_64/sequoia-octopus-librnp-[0-9]*.rpm)
+          lib=$(cat "$RUNNER_TEMP/lib-path")
+          dnf -y swap thunderbird-librnp-rnp sequoia-octopus-librnp
+          rpm -q sequoia-octopus-librnp
+          python3 .github/packaging/smoke.py "$lib" any
+          dnf -y upgrade "$ours"
+          rpm -q sequoia-octopus-librnp
+          rpm -V sequoia-octopus-librnp
+          python3 .github/packaging/smoke.py "$lib" octopus
+          dnf -y distro-sync sequoia-octopus-librnp
+          rpm -q sequoia-octopus-librnp | tee "$RUNNER_TEMP/after"
+          if grep -q rfc9980 "$RUNNER_TEMP/after"; then exit 1; fi
+          python3 .github/packaging/smoke.py "$lib" any
 
   codespell:
     name: codespell

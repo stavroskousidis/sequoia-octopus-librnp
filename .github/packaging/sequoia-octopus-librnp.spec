@@ -1,0 +1,99 @@
+# Fork-only file. It is not part of the upstream series.
+# Master copy: stavroskousidis/pqc-octopus, packaging/octopus/.
+#
+# Fedora 45 package of the Octopus from the integration branch `pqc` of
+# stavroskousidis/sequoia-octopus-librnp, with RFC 9980 (Post-Quantum
+# Cryptography in OpenPGP). It replaces Fedora's own sequoia-octopus-librnp
+# under the same name, file and capabilities, so that `dnf swap` with
+# thunderbird-librnp-rnp works as it does for Fedora's package.
+#
+# The Rust crates are bundled (Source1, made by make-sources.sh with
+# `cargo vendor` from the branch's Cargo.lock), because the branch requires
+# sequoia-openpgp 2.5.1 and Fedora 45 ships 2.4.2 (decision of 2026-12-03
+# on Q8 in stavroskousidis/pqc-octopus).
+#
+# Build: .github/packaging/make-sources.sh writes both sources and prints
+# the --define options for rpmbuild (README.md in this directory).
+
+%bcond check 1
+
+# The commit of `pqc` that is packaged, and the date of that commit
+# (YYYYMMDD). make-sources.sh passes both.
+%{!?commit: %global commit 0000000000000000000000000000000000000000}
+%{!?snapdate: %global snapdate 19700101}
+%global shortcommit %(c=%{commit}; echo ${c:0:7})
+
+# Upstream's version in Cargo.toml.
+%global upstream_version 1.11.1
+
+Name:           sequoia-octopus-librnp
+# A snapshot after the upstream release: sorts after Fedora's
+# 1.11.1-N and before any 1.11.2 or later.
+Version:        %{upstream_version}^%{snapdate}git%{shortcommit}
+Release:        1.rfc9980%{?dist}
+Summary:        Sequoia-based OpenPGP backend for Thunderbird, with RFC 9980
+
+# The Octopus: LGPL-2.0-or-later. The rest: the bundled crates, as in
+# LICENSE.dependencies (cargo-license output for Linux, crypto-openssl,
+# without development dependencies).
+License:        LGPL-2.0-or-later AND ((Apache-2.0 OR MIT) AND BSD-3-Clause) AND ((MIT OR Apache-2.0) AND Unicode-3.0) AND (0BSD OR MIT OR Apache-2.0) AND (Apache-2.0 AND ISC) AND (Apache-2.0 OR BSL-1.0) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR MIT) AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND (BSD-2-Clause OR Apache-2.0 OR MIT) AND (CC0-1.0 OR MIT-0 OR Apache-2.0) AND (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)) AND (ISC AND (Apache-2.0 OR ISC)) AND (MIT AND (MIT OR Apache-2.0)) AND (MIT OR Apache-2.0 OR Zlib) AND (MIT OR Apache-2.0) AND (MIT OR LGPL-3.0-or-later) AND (MIT OR Zlib OR Apache-2.0) AND (Unlicense OR MIT) AND (Zlib OR Apache-2.0 OR MIT) AND Apache-2.0 AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND MPL-2.0 AND Unicode-3.0
+URL:            https://github.com/stavroskousidis/sequoia-octopus-librnp/tree/pqc
+Source0:        %{name}-%{shortcommit}.tar.gz
+Source1:        %{name}-%{shortcommit}-vendor.tar.xz
+
+BuildRequires:  cargo-rpm-macros >= 26
+BuildRequires:  gcc
+BuildRequires:  clang-devel
+BuildRequires:  capnproto
+BuildRequires:  pkgconfig(openssl)
+BuildRequires:  pkgconfig(sqlite3)
+
+# The OpenPGP backend that Thunderbird loads as librnp.so. The two
+# alternatives are this package and thunderbird-librnp-rnp; Fedora's
+# thunderbird requires one of them.
+Provides:       thunderbird-librnp = %{version}-%{release}
+Conflicts:      thunderbird-librnp-rnp
+
+%description
+The Octopus reimplements the C interface of RNP, the OpenPGP library that
+Thunderbird uses, with Sequoia. This build is the integration branch `pqc`
+of stavroskousidis/sequoia-octopus-librnp: it adds the post-quantum
+algorithms of RFC 9980 (ML-KEM and ML-DSA composites, SLH-DSA) in v6 keys,
+and the ML-KEM-768+X25519 encryption subkey in v4 keys. The cryptography is
+sequoia-openpgp's, with the OpenSSL backend.
+
+It replaces Fedora's sequoia-octopus-librnp. Thunderbird shows and uses
+v6 and post-quantum keys only with the Thunderbird patch of the same
+project; without it, Thunderbird refuses them as before.
+
+%prep
+%autosetup -n %{name}-%{shortcommit} -p1 -a1
+%cargo_prep -v vendor
+
+%build
+%cargo_build -n -f crypto-openssl
+%{cargo_license_summary -n -f crypto-openssl}
+%{cargo_license -n -f crypto-openssl} > LICENSE.dependencies
+%{cargo_vendor_manifest}
+
+%install
+# %%cargo_build builds with the profile `rpm` (cargo-rpm-macros 26).
+install -Dpm 0755 target/rpm/libsequoia_octopus_librnp.so \
+    %{buildroot}%{_libdir}/thunderbird/librnp.so
+
+%if %{with check}
+%check
+%cargo_test -n -f crypto-openssl
+%endif
+
+%files
+%license LICENSE.txt
+%license LICENSE.dependencies
+%license cargo-vendor.txt
+%doc README.md NEWS
+%{_libdir}/thunderbird/librnp.so
+
+%changelog
+* Fri Dec 04 2026 Stavros Kousidis <fluppe2@users.noreply.github.com>
+- First package of the integration branch pqc (RFC 9980); the version
+  names the packaged commit
