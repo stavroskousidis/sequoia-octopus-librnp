@@ -34,6 +34,11 @@
 //! [`RelaxedPolicy`].  It accepts whatever is cryptographically
 //! valid, but it applies the rules for signatures, too.
 //!
+//! Before a secret key is decrypted using a password, the policy is
+//! asked about its S2K, see `RnpContext::decrypt_secret_in_place`.
+//! The standard policy refuses Argon2 parameters that make deriving a
+//! key unreasonably costly.
+//!
 //! Note: we do not ask the policy before we sign.  Like for any other
 //! key that the policy rejects, the caller is expected to check that
 //! the key allows signing before it uses the key.  What we sign must
@@ -48,6 +53,7 @@ use openpgp::{
     Packet,
     Result,
     cert::prelude::*,
+    crypto::S2K,
     packet::{
         Signature,
         key::PublicParts,
@@ -55,6 +61,7 @@ use openpgp::{
     policy::{
         HashAlgoSecurity,
         Policy,
+        S2KContext,
         StandardPolicy,
     },
     types::{
@@ -295,12 +302,9 @@ impl Policy for OctopusPolicy {
         self.standard.packet(packet)
     }
 
-    // Policy::s2k has been added in sequoia-openpgp 2.5.0, and its
-    // default implementation rejects everything.  We do not forward
-    // it, because we also build with sequoia-openpgp 2.4, which does
-    // not have it.  Sequoia only consults it in functions that take a
-    // policy for that purpose (e.g. SKESK::decrypt_with_policy), and
-    // we call none of them.
+    fn s2k(&self, s2k: &S2K, context: S2KContext) -> Result<()> {
+        self.standard.s2k(s2k, context)
+    }
 }
 
 /// The policy for looking at certificates that the policy of the
@@ -314,7 +318,9 @@ impl Policy for OctopusPolicy {
 /// exception: it rejects the signatures that violate the rules of RFC
 /// 9980, see [`check_signature`], because a verifying implementation
 /// must reject them.  Hence, a certificate is not valid under this
-/// policy if it depends on such a signature.
+/// policy if it depends on such a signature.  (It does not override
+/// [`Policy::s2k`], which rejects every S2K by default: it is not
+/// used to decrypt secret key material.)
 ///
 /// Do not use this policy to decide whether something can be used.
 #[derive(Clone, Debug, Default)]
@@ -1118,6 +1124,94 @@ mod tests {
         standard.reject_symmetric_algo(SymmetricAlgorithm::AES256);
         let p = OctopusPolicy::from(standard);
         assert!(p.symmetric_algorithm(SymmetricAlgorithm::AES256).is_err());
+        Ok(())
+    }
+
+    /// The policy asks the standard policy about the S2K with which
+    /// secret key material is protected (CVE-2026-115837 of
+    /// sequoia-openpgp), with the standard policy's limits on Argon2,
+    /// and with those that the context configured.
+    #[test]
+    fn policy_limits_s2k() -> Result<()> {
+        use openpgp::packet::key::SecretKeyMaterial;
+        use openpgp::parse::Parse;
+        use openpgp::policy::Argon2Limit;
+
+        let argon2 = |t, p, m| S2K::Argon2 { salt: [0; 16], t, p, m };
+        let contexts = [S2KContext::Key, S2KContext::SKESK];
+
+        // What the standard policy says, for parameters on both sides
+        // of its limits.
+        let p = OctopusPolicy::default();
+        let standard = StandardPolicy::new();
+        for t in [1, 3, 32, 33, 64, 65, 128, 129, 255] {
+            for parallelism in [1, 4, 255] {
+                for m in 3..=24 {
+                    for context in contexts {
+                        let s2k = argon2(t, parallelism, m);
+                        assert_eq!(p.s2k(&s2k, context).is_ok(),
+                                   standard.s2k(&s2k, context).is_ok(),
+                                   "{:?} {:?}", s2k, context);
+                    }
+                }
+            }
+        }
+
+        // Accepted: the S2K of RFC 9580, Appendix A.5 (t = 1, p = 4,
+        // m = 21, the first recommended option of RFC 9106), which
+        // is also what the RNP that Thunderbird vendors uses to
+        // protect a v6 key on 64-bit systems; and on 32-bit systems
+        // (t = 3, p = 4, m = 16), which is also Sequoia's default
+        // for Argon2.  A.5 needs sequoia-openpgp 2.5.1: 2.5.0
+        // accepts at most m = 20.
+        let a5 = openpgp::Cert::from_bytes(
+            include_bytes!("../tests/data/rfc9580/A.5.asc"))?;
+        let mut a5_s2ks = Vec::new();
+        for ka in a5.keys() {
+            match ka.key().clone().parts_into_secret()?.secret() {
+                SecretKeyMaterial::Encrypted(e) => {
+                    assert!(matches!(e.s2k(),
+                                     S2K::Argon2 { t: 1, p: 4, m: 21, .. }));
+                    a5_s2ks.push(e.s2k().clone());
+                },
+                _ => panic!("A.5 is locked"),
+            }
+        }
+        assert_eq!(a5_s2ks.len(), 2);
+        // What the Octopus protects v6 keys with (answer 11b), and
+        // the other kinds of S2K, which have no limits.
+        let iterated = S2K::default();
+        assert!(matches!(iterated, S2K::Iterated { .. }));
+        #[allow(deprecated)]
+        let others = [
+            iterated,
+            S2K::Salted { hash: HashAlgorithm::SHA256, salt: [0; 8] },
+            S2K::Simple { hash: HashAlgorithm::SHA256 },
+        ];
+        for s2k in a5_s2ks.iter().chain(others.iter())
+            .chain([argon2(3, 4, 16), S2K::argon2_defaults()?].iter())
+        {
+            for context in contexts {
+                assert!(p.s2k(s2k, context).is_ok(), "{:?}", s2k);
+            }
+        }
+
+        // Refused: more memory, or more passes, than the limits.
+        for s2k in [argon2(1, 4, 22), argon2(33, 4, 21), argon2(65, 4, 20),
+                    argon2(129, 4, 19), argon2(255, 255, 255)]
+        {
+            for context in contexts {
+                assert!(p.s2k(&s2k, context).is_err(), "{:?}", s2k);
+            }
+        }
+
+        // The limits that the context configured apply.
+        let mut p = OctopusPolicy::default();
+        p.standard_mut().clear_argon2_limits();
+        p.standard_mut().limit_argon2(Argon2Limit::new(None, None, None, 9));
+        assert!(p.s2k(&argon2(1, 1, 9), S2KContext::Key).is_ok());
+        assert!(p.s2k(&argon2(1, 1, 10), S2KContext::Key).is_err());
+        assert!(p.s2k(&argon2(1, 1, 10), S2KContext::SKESK).is_err());
         Ok(())
     }
 }

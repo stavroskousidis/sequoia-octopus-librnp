@@ -1350,7 +1350,7 @@ fn rnp_key_unprotect(rnp_key: *mut RnpKey,
         } else {
             t!("Key {:X} is currently protected", fp);
             if let Some(p) = password {
-                key = key.decrypt_secret(&p.into())
+                ctx.decrypt_secret_in_place(&mut key, &p.into())
                     .map_err(|_| Error::BadPassword)?;
             } else {
                 key = ctx.decrypt_key_for(None, key, RnpPasswordFor::Protect)
@@ -6430,6 +6430,177 @@ Pnn+We1aTBhaGa86AQ==
             assert_eq!(r, RNP_SUCCESS);
         }
 
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
+    /// Replaces the protection of every secret key of the
+    /// certificate with AEAD (AES-256, OCB) and the S2K, using the
+    /// password.
+    fn protect_with_s2k(cert: &Cert, s2k: &openpgp::crypto::S2K,
+                        password: &str)
+                        -> Cert
+    {
+        use openpgp::cert::amalgamation::key::PrimaryKey;
+        use openpgp::types::{AEADAlgorithm, SymmetricAlgorithm};
+        let mut packets: Vec<openpgp::Packet> = Vec::new();
+        for ka in cert.keys().secret() {
+            let (key, mut secret) = ka.key().clone().take_secret();
+            if secret.is_encrypted() {
+                secret = secret.decrypt(&key, &password.into()).unwrap();
+            }
+            secret.encrypt_in_place_with(
+                &key, s2k.clone(), SymmetricAlgorithm::AES256,
+                Some(AEADAlgorithm::OCB), &password.into()).unwrap();
+            let key = key.add_secret(secret).0;
+            packets.push(if ka.primary() {
+                key.role_into_primary().into()
+            } else {
+                key.role_into_subordinate().into()
+            });
+        }
+        cert.clone().insert_packets(packets).unwrap().0
+    }
+
+    /// Unlocking a secret key asks the context's policy about the
+    /// key's S2K before a key is derived from the password (W5d,
+    /// CVE-2026-115837 of sequoia-openpgp): where the policy refuses
+    /// the key's Argon2 parameters, the key is neither unlocked nor
+    /// unprotected, not even with the right password, in each of the
+    /// three ways a password reaches it: `rnp_key_unlock`,
+    /// `rnp_key_unprotect` with a password, and the password callback
+    /// (here through `rnp_key_unprotect` without a password, which
+    /// goes the way of signing and decrypting).  Where the policy
+    /// accepts them, all three work.
+    #[test]
+    fn unlocking_asks_the_policy() -> openpgp::Result<()> {
+        use openpgp::crypto::S2K;
+        use openpgp::policy::Argon2Limit;
+        use crate::op_verify::tests::{Passwords, password_cb};
+
+        let password = "bob's password";
+        let userid = "Bob <bob@example.org>";
+        // Cheap parameters: t = 1, p = 1, m = 10 (1 MiB).
+        let bob = protect_with_s2k(&v6_cert(userid), &S2K::argon2(1, 1, 10)?,
+                                   password);
+
+        for strict in [false, true] {
+            let ctx = new_ctx();
+            if strict {
+                // At most m = 9.
+                let mut policy = unsafe { &*ctx }.policy.write().unwrap();
+                policy.standard_mut().clear_argon2_limits();
+                policy.standard_mut().limit_argon2(
+                    Argon2Limit::new(None, None, None, 9));
+            }
+            let (status, _) = import_keys(
+                ctx, &bob.as_tsk().to_vec()?,
+                RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+            assert_eq!(status, RNP_SUCCESS);
+            let mut passwords = Passwords { password: Some(password),
+                                            calls: 0 };
+            let r = unsafe {
+                crate::rnp_ffi_set_pass_provider(
+                    ctx, password_cb, &mut passwords as *mut _ as *mut c_void)
+            };
+            assert_eq!(r, RNP_SUCCESS);
+            let works = |r: RnpResult| (r == RNP_SUCCESS) == ! strict;
+
+            for (how, fp, key) in every_handle(ctx, &bob, userid) {
+                assert!(works(unlock(key, password)),
+                        "strict: {}, {} {}", strict, how, fp);
+                assert_eq!(protected_secret_locked(key), (true, true, strict),
+                           "strict: {}, {} {}", strict, how, fp);
+                let r = unsafe { rnp_key_lock(key) };
+                assert_eq!(r, RNP_SUCCESS);
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+
+            for (i, ka) in bob.keys().enumerate() {
+                let fp = ka.key().fingerprint();
+                let key = locate(ctx, &fp);
+                passwords.calls = 0;
+                let (r, callback) = if i % 2 == 0 {
+                    (unsafe { rnp_key_unprotect(key, std::ptr::null()) }, 1)
+                } else {
+                    (unprotect(key, password), 0)
+                };
+                assert!(works(r), "strict: {}, {}", strict, fp);
+                assert_eq!(passwords.calls, callback,
+                           "strict: {}, {}", strict, fp);
+                assert_eq!(protection_type(key),
+                           if strict { "AEAD-encrypted" } else { "None" },
+                           "strict: {}, {}", strict, fp);
+                let stored = stored_key(ctx, &bob.fingerprint(), &fp);
+                assert_eq!(stored.secret().is_encrypted(), strict);
+                let r = unsafe { rnp_key_handle_destroy(key) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+
+            let r = unsafe { rnp_ffi_destroy(ctx) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+        Ok(())
+    }
+
+    /// With the standard policy's limits, a key whose Argon2
+    /// parameters ask for 4 GiB of memory (m = 22) is refused
+    /// quickly, before anything is derived from the password.  The
+    /// key is protected cheaply and then given those parameters, so
+    /// the password would not decrypt it anyway; what is tested is
+    /// that it is not tried.
+    #[test]
+    fn unlocking_refuses_costly_argon2_quickly() -> openpgp::Result<()> {
+        use openpgp::cert::amalgamation::key::PrimaryKey;
+        use openpgp::crypto::S2K;
+        use openpgp::packet::key::{Encrypted, SecretKeyMaterial};
+        use std::time::{Duration, Instant};
+
+        let password = "bob's password";
+        let userid = "Bob <bob@example.org>";
+        let bob = protect_with_s2k(&v6_cert(userid), &S2K::argon2(1, 1, 10)?,
+                                   password);
+        let mut packets: Vec<openpgp::Packet> = Vec::new();
+        for ka in bob.keys().secret() {
+            let (key, secret) = ka.key().clone().take_secret();
+            let e = match secret {
+                SecretKeyMaterial::Encrypted(e) => e,
+                _ => panic!("protected above"),
+            };
+            let costly = S2K::Argon2 { salt: [7; 16], t: 1, p: 4, m: 22 };
+            let e = Encrypted::new_aead(
+                costly, e.algo(), e.aead_algo().unwrap(),
+                e.aead_iv().unwrap().into(), e.ciphertext()?.into());
+            let key = key.add_secret(e.into()).0;
+            packets.push(if ka.primary() {
+                key.role_into_primary().into()
+            } else {
+                key.role_into_subordinate().into()
+            });
+        }
+        let bob = bob.insert_packets(packets)?.0;
+
+        let ctx = new_ctx();
+        let (status, _) = import_keys(
+            ctx, &bob.as_tsk().to_vec()?,
+            RNP_LOAD_SAVE_PUBLIC_KEYS | RNP_LOAD_SAVE_SECRET_KEYS);
+        assert_eq!(status, RNP_SUCCESS);
+        for ka in bob.keys() {
+            let fp = ka.key().fingerprint();
+            let key = locate(ctx, &fp);
+            assert_eq!(protection_type(key), "AEAD-encrypted");
+            for f in [unlock, unprotect] {
+                let start = Instant::now();
+                assert_ne!(f(key, password), RNP_SUCCESS, "{}", fp);
+                assert!(start.elapsed() < Duration::from_secs(5),
+                        "{}: {:?}", fp, start.elapsed());
+            }
+            assert_eq!(protected_secret_locked(key), (true, true, true));
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
         let r = unsafe { rnp_ffi_destroy(ctx) };
         assert_eq!(r, RNP_SUCCESS);
         Ok(())
