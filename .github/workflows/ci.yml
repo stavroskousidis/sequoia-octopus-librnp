@@ -6,7 +6,9 @@
 #
 # Jobs:
 #   fedora     Fedora 45 container, feature crypto-openssl: the shipping
-#              configuration.
+#              configuration. After the full test run, the negative tests
+#              of RFC 9980 run once more as one suite, with their sections
+#              (.github/negative/README.md).
 #   ubuntu     Ubuntu 24.04 runner, sequoia-openpgp's RustCrypto backend: the
 #              configuration the agent container uses for post-quantum tests.
 #   debian     Debian trixie container, default backend (Nettle), with the
@@ -72,7 +74,7 @@ jobs:
         run: |
           dnf -y install git-core rust cargo gcc clang clang-devel llvm-devel \
             pkgconf-pkg-config openssl openssl-devel sqlite-devel capnproto \
-            binutils
+            binutils python3
       - uses: actions/checkout@v5
       - name: Environment
         run: |
@@ -85,6 +87,10 @@ jobs:
           git rev-parse HEAD
       - name: cargo test
         run: cargo test --no-default-features --features crypto-openssl
+      - name: RFC 9980 negative tests, one suite
+        run: |
+          python3 .github/negative/run-suite.py .github/negative/tests.tsv -- \
+            cargo test --no-default-features --features crypto-openssl --lib
       - name: Cargo.lock is unchanged
         run: git diff --exit-code Cargo.lock
       - name: cargo build
