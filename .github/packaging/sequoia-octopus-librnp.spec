@@ -97,12 +97,15 @@ The Octopus reimplements the C interface of RNP, the OpenPGP library that
 Thunderbird uses, with Sequoia. This build is the integration branch `pqc`
 of stavroskousidis/sequoia-octopus-librnp: it adds the post-quantum
 algorithms of RFC 9980 (ML-KEM and ML-DSA composites, SLH-DSA) in v6 keys,
-and the ML-KEM-768+X25519 encryption subkey in v4 keys. The cryptography is
-sequoia-openpgp's, with the OpenSSL backend.
+and the ML-KEM-768+X25519 encryption subkey in v4 keys, the one v4 case
+that RFC 9980, section 3.5 (Key Version Binding) allows. The cryptography
+is sequoia-openpgp's, with the OpenSSL backend.
 
-It replaces Fedora's sequoia-octopus-librnp. Thunderbird shows and uses
-v6 and post-quantum keys only with the Thunderbird patch of the same
-project; without it, Thunderbird refuses them as before.
+It replaces Fedora's sequoia-octopus-librnp. Thunderbird 161.0 without the
+Thunderbird patch of the same project refuses every v6 key on import
+(fingerprints longer than 40 characters, in
+mail/extensions/openpgp/content/modules/RNP.sys.mjs), so of the
+post-quantum keys it shows only a v4 key with an ML-KEM-768+X25519 subkey.
 
 %prep
 %autosetup -n %{name}-%{shortcommit} -p1 -a1
