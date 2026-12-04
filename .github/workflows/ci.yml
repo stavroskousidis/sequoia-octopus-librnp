@@ -324,16 +324,20 @@ jobs:
           dnf -q repoquery --latest-limit=1 \
             --queryformat '%{name}-%{evr}.%{arch} %{repoid}\n' \
             thunderbird thunderbird-librnp-rnp sequoia-octopus-librnp
-          for p in thunderbird thunderbird-librnp-rnp sequoia-octopus-librnp; do
+          echo "--- thunderbird, requires (librnp)"
+          dnf -q repoquery --latest-limit=1 --requires thunderbird | grep -i rnp
+          for p in thunderbird-librnp-rnp sequoia-octopus-librnp; do
             for t in provides requires conflicts obsoletes; do
               echo "--- $p, $t"
               dnf -q repoquery --latest-limit=1 --"$t" "$p"
             done
             echo "--- $p, files"
-            dnf -q repoquery --latest-limit=1 -l "$p" | grep -v '^/usr/share/' || true
+            dnf -q repoquery --latest-limit=1 -l "$p" | grep -v '^/usr/lib/.build-id'
           done
-          dnf -q download --source sequoia-octopus-librnp
-          dnf -q download --arch x86_64 sequoia-octopus-librnp
+          dnf -y --enable-repo=fedora-source --enable-repo=updates-source \
+            download --source sequoia-octopus-librnp
+          dnf -y download --arch x86_64 sequoia-octopus-librnp
+          ls -l
           rpm2cpio sequoia-octopus-librnp-*.src.rpm | cpio -id '*.spec'
           echo "--- Fedora's sequoia-octopus-librnp.spec"
           cat sequoia-octopus-librnp.spec

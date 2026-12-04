@@ -48,11 +48,15 @@ BuildRequires:  capnproto
 BuildRequires:  pkgconfig(openssl)
 BuildRequires:  pkgconfig(sqlite3)
 
-# The OpenPGP backend that Thunderbird loads as librnp.so. The two
-# alternatives are this package and thunderbird-librnp-rnp; Fedora's
-# thunderbird requires one of them.
-Provides:       thunderbird-librnp = %{version}-%{release}
-Conflicts:      thunderbird-librnp-rnp
+# The OpenPGP backend that Thunderbird loads as librnp.so, as in Fedora's
+# package: Fedora's thunderbird requires thunderbird-librnp(x86-64) (or
+# librnp(x86-64)), and its two providers, this package and
+# thunderbird-librnp-rnp, each conflict with the capability, so only one
+# is installed. rpm ignores a package's conflict with itself.
+Requires:       thunderbird%{?_isa}
+Provides:       thunderbird-librnp
+Provides:       thunderbird-librnp%{?_isa}
+Conflicts:      thunderbird-librnp%{?_isa}
 
 %description
 The Octopus reimplements the C interface of RNP, the OpenPGP library that
