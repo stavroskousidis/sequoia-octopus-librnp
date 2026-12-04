@@ -7444,7 +7444,7 @@ Pnn+We1aTBhaGa86AQ==
 
     /// A v6 signing subkey whose binding signature is made by a
     /// primary key using a classic algorithm, with SHA-224 or
-    /// SHA-384.
+    /// SHA-384, and whose primary key binding signature uses SHA-512.
     ///
     /// When the subkey's expiration changes, Sequoia makes its
     /// primary key binding signature with the hash algorithm of the
@@ -7497,7 +7497,7 @@ Pnn+We1aTBhaGa86AQ==
                 let mut subkey_signer = subkey.clone().into_keypair()?;
                 let backsig =
                     SignatureBuilder::new(SignatureType::PrimaryKeyBinding)
-                    .set_hash_algo(HashAlgorithm::SHA256)
+                    .set_hash_algo(HashAlgorithm::SHA512)
                     .sign_primary_key_binding(&mut subkey_signer, primary,
                                               &subkey)?;
                 let binding =
@@ -7530,6 +7530,10 @@ Pnn+We1aTBhaGa86AQ==
                 assert_eq!(backsigs[0].typ(), SignatureType::PrimaryKeyBinding,
                            "{}", what);
                 assert_eq!(backsigs[0].pk_algo(), algo, "{}", what);
+                // It is a new one, not the one of the old binding
+                // signature, which used SHA-512.
+                assert_eq!(backsigs[0].signature_creation_time(),
+                           sig.signature_creation_time(), "{}", what);
                 let expected = if algo != PublicKeyAlgorithm::Ed25519
                     && binding_hash == HashAlgorithm::SHA224
                 {
