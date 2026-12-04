@@ -31,9 +31,6 @@ def main():
     lib = ctypes.CDLL(path)
     lib.rnp_version_string_full.restype = ctypes.c_char_p
     lib.rnp_version_string_full.argtypes = []
-    lib.rnp_supports_feature.restype = ctypes.c_uint32
-    lib.rnp_supports_feature.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_bool)]
 
     version = lib.rnp_version_string_full().decode()
     is_octopus = "+sequoia-openpgp-" in version
@@ -41,6 +38,20 @@ def main():
     ok = expect == "any" or is_octopus == (expect == "octopus")
     if not ok:
         print(f"FAIL: expected {expect}")
+
+    # Thunderbird declares the function as optional; an older library
+    # (Fedora's Octopus 1.11.1, for example) does not export it.
+    try:
+        lib.rnp_supports_feature.restype = ctypes.c_uint32
+    except AttributeError:
+        print("  rnp_supports_feature: not exported")
+        if expect == "octopus":
+            print("FAIL: rnp_supports_feature is not exported")
+            ok = False
+        print("smoke: ok" if ok else "smoke: FAILED")
+        sys.exit(0 if ok else 1)
+    lib.rnp_supports_feature.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_bool)]
 
     for algo, name in NAMES.items():
         supported = ctypes.c_bool(False)
