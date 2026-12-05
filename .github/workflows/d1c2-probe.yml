@@ -1,5 +1,6 @@
-# Probe of D1c2, fork-only and temporary: which Taskcluster build of
-# comm-central fits upstream Thunderbird main. Reads public services only.
+# Probe of D1c2, fork-only and temporary: map the Firefox revision of a
+# comm-central build to a commit of mozilla-firefox/firefox. Reads public
+# services only.
 name: D1c2 probe
 on:
   push:
@@ -11,12 +12,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - name: Upstream main
+      - name: Mapping
         run: |
-          git clone -q --filter=blob:none --no-checkout --depth 60 --branch main https://github.com/thunderbird/thunderbird-desktop /tmp/tb
-          git -C /tmp/tb log --format='%H %cI %s' -60 | cut -c1-160
-          git -C /tmp/tb log --format='%H' -60 > /tmp/revs
-          git ls-remote https://github.com/mozilla-firefox/firefox refs/heads/main refs/heads/beta refs/heads/autoland | head
-      - name: Taskcluster
-        run: python3 .github/d1c2/probe.py $(cat /tmp/revs)
+          hg=2760c7e8a7f55445c9c429d4c856cec73d51bf00
+          for u in "https://lando.moz.tools/api/hg2git/firefox/$hg" \
+                   "https://lando.moz.tools/api/hg2git/mozilla-central/$hg" \
+                   "https://hg.mozilla.org/mozilla-central/json-rev/$hg"; do
+            echo "== $u"; curl -sS -m 60 -w '\nHTTP %{http_code}\n' "$u" | head -c 1500; echo
+          done
+          curl -sS -m 60 "https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/NwSlGYeFRSWnloaZP2BTcQ" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["metadata"]); print({k:v for k,v in d["payload"].get("env",{}).items()})' | head -c 3000; echo
+          curl -sSI -m 60 -L "https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/NwSlGYeFRSWnloaZP2BTcQ/artifacts/public/checkout.bundle" | grep -i 'content-length\|content-type\|^HTTP'
+      - name: Fetch by git commit
+        run: |
+          git init -q /tmp/fx && cd /tmp/fx
+          git remote add origin https://github.com/mozilla-firefox/firefox
+          sha=$(curl -sS -m 60 "https://lando.moz.tools/api/hg2git/firefox/2760c7e8a7f55445c9c429d4c856cec73d51bf00" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("git_hash",""))' || true)
+          echo "git: $sha"
+          if [ -n "$sha" ]; then
+            git fetch -q --depth 1 --filter=blob:none origin "$sha" && git log -1 --format='%H %cI %s%n%b' FETCH_HEAD | head -20
+          fi
