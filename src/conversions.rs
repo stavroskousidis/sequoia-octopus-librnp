@@ -16,6 +16,7 @@ use openpgp::{
         PublicKeyAlgorithm,
         ReasonForRevocation,
         KeyFlags,
+        SignatureType,
     }
 };
 
@@ -300,6 +301,34 @@ impl ToRnpId for ReasonForRevocation {
             UIDRetired => "no longer valid",
             // Like RNP, map all other codes to the empty string.
             _ => "",
+        }
+    }
+}
+
+impl ToRnpId for SignatureType {
+    fn to_rnp_id(&self) -> &str {
+        use SignatureType::*;
+        match self {
+            Binary => "binary",
+            Text => "text",
+            Standalone => "standalone",
+            GenericCertification => "certification (generic)",
+            PersonaCertification => "certification (persona)",
+            CasualCertification => "certification (casual)",
+            PositiveCertification => "certification (positive)",
+            SubkeyBinding => "subkey binding",
+            PrimaryKeyBinding => "primary key binding",
+            DirectKey => "direct",
+            KeyRevocation => "key revocation",
+            SubkeyRevocation => "subkey revocation",
+            CertificationRevocation => "certification revocation",
+            Timestamp => "timestamp",
+            Confirmation => "third-party",
+            // RNP's documentation promises "unknown: " followed by
+            // the number, but RNP returns "unknown" for all other
+            // types, including certification approvals.  Do the
+            // same.
+            _ => "unknown",
         }
     }
 }

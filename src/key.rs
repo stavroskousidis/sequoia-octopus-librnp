@@ -3199,6 +3199,234 @@ Pnn+We1aTBhaGa86AQ==
         Ok(())
     }
 
+    /// RNP's names of the signature types of RFC 9580, Section 5.2.1
+    /// (Table 4), from the documentation of rnp_signature_get_type in
+    /// RNP 0.18.1's rnp.h.
+    const RNP_SIGNATURE_TYPES: &[(u8, &str)] = &[
+        (0x00, "binary"),
+        (0x01, "text"),
+        (0x02, "standalone"),
+        (0x10, "certification (generic)"),
+        (0x11, "certification (persona)"),
+        (0x12, "certification (casual)"),
+        (0x13, "certification (positive)"),
+        (0x18, "subkey binding"),
+        (0x19, "primary key binding"),
+        (0x1F, "direct"),
+        (0x20, "key revocation"),
+        (0x28, "subkey revocation"),
+        (0x30, "certification revocation"),
+        (0x40, "timestamp"),
+        (0x50, "third-party"),
+    ];
+
+    /// Returns the signature's type according to
+    /// rnp_signature_get_type.
+    fn get_signature_type(sig: *const RnpSignature) -> String {
+        use std::ffi::CStr;
+        use crate::signature::rnp_signature_get_type;
+
+        let mut typ: *mut c_char = std::ptr::null_mut();
+        let r = unsafe {
+            rnp_signature_get_type(sig, &mut typ as *mut *mut _)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+        assert!(! typ.is_null());
+        let result = unsafe { CStr::from_ptr(typ) }.to_str().unwrap()
+            .to_string();
+        unsafe { crate::buffer::rnp_buffer_destroy(typ as *mut _) };
+        result
+    }
+
+    /// rnp_signature_get_type returns RNP's name for each signature
+    /// type that RNP knows, and "unknown" for every other type, as
+    /// RNP 0.18.1 does (its documentation says "unknown: " followed
+    /// by the number, but its implementation returns "unknown").
+    #[test]
+    fn signature_type_names() -> openpgp::Result<()> {
+        use openpgp::cert::CertBuilder;
+        use openpgp::packet::signature::SignatureBuilder;
+        use openpgp::types::{HashAlgorithm, SignatureType};
+        use crate::signature::rnp_signature_get_type;
+
+        let (cert, _) = CertBuilder::new().generate()?;
+        let mut signer = cert.primary_key().key().clone()
+            .parts_into_secret()?.into_keypair()?;
+
+        let mut known = 0;
+        for n in 0..=255u8 {
+            let typ = SignatureType::from(n);
+            assert_eq!(u8::from(typ), n);
+            let hash = HashAlgorithm::SHA256.context()?
+                .for_signature(signer.public().version());
+            let sig = SignatureBuilder::new(typ)
+                .sign_hash(&mut signer, hash)?;
+            assert_eq!(u8::from(sig.typ()), n);
+
+            let expected = RNP_SIGNATURE_TYPES.iter()
+                .find(|(id, _)| *id == n)
+                .map(|(_, name)| *name);
+            if expected.is_some() {
+                known += 1;
+            }
+            let sig = RnpSignature::new(std::ptr::null(), sig, None);
+            assert_eq!(get_signature_type(&sig as *const _),
+                       expected.unwrap_or("unknown"),
+                       "type {:#04x}", n);
+        }
+        assert_eq!(known, RNP_SIGNATURE_TYPES.len());
+
+        // NULL pointers.
+        let hash = HashAlgorithm::SHA256.context()?
+            .for_signature(signer.public().version());
+        let sig = SignatureBuilder::new(SignatureType::Binary)
+            .sign_hash(&mut signer, hash)?;
+        let sig = RnpSignature::new(std::ptr::null(), sig, None);
+        let mut typ: *mut c_char = std::ptr::null_mut();
+        let r = unsafe {
+            rnp_signature_get_type(std::ptr::null(),
+                                   &mut typ as *mut *mut _)
+        };
+        assert_eq!(r, RNP_ERROR_NULL_POINTER);
+        assert!(typ.is_null());
+        let r = unsafe {
+            rnp_signature_get_type(&sig as *const _, std::ptr::null_mut())
+        };
+        assert_eq!(r, RNP_ERROR_NULL_POINTER);
+
+        Ok(())
+    }
+
+    /// The types of the signatures that rnp_key_get_signature_at and
+    /// rnp_uid_get_signature_at return, the way Thunderbird looks for
+    /// a hard revocation (RNP.isHardRevoked): a key revocation on the
+    /// primary key, a subkey revocation on the subkey.
+    #[test]
+    fn signature_types_of_a_certificate() -> openpgp::Result<()> {
+        use std::collections::BTreeSet;
+        use openpgp::cert::CertBuilder;
+        use openpgp::packet::signature::SignatureBuilder;
+        use openpgp::types::SignatureType;
+        use crate::signature::rnp_signature_handle_destroy;
+        use crate::userid::{
+            RnpUserID,
+            rnp_uid_get_signature_at,
+            rnp_uid_get_signature_count,
+            rnp_uid_handle_destroy,
+        };
+
+        let (cert, _) = CertBuilder::general_purpose(Some("alice"))
+            .generate()?;
+        let mut signer = cert.primary_key().key().clone()
+            .parts_into_secret()?.into_keypair()?;
+        let subkey = cert.keys().subkeys().next().unwrap().key().clone();
+        let subkey_rev = SubkeyRevocationBuilder::new()
+            .set_reason_for_revocation(ReasonForRevocation::KeyCompromised,
+                                       b"")?
+            .build(&mut signer, &cert, &subkey, None)?;
+        let rev = CertRevocationBuilder::new()
+            .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"")?
+            .build(&mut signer, &cert, None)?;
+
+        // A third-party certification of the user ID.
+        let (bob, _) = CertBuilder::new().generate()?;
+        let mut bob_signer = bob.primary_key().key().clone()
+            .parts_into_secret()?.into_keypair()?;
+        let userid = cert.userids().next().unwrap().userid().clone();
+        let certification =
+            SignatureBuilder::new(SignatureType::GenericCertification)
+            .sign_userid_binding(&mut bob_signer, cert.primary_key().key(),
+                                 &userid)?;
+
+        let (cert, _) = cert.insert_packets(vec![
+            Packet::from(subkey_rev),
+            Packet::from(rev),
+            Packet::from(userid),
+            Packet::from(certification),
+        ])?;
+
+        // What Sequoia says, using RNP's names.
+        let names = |sigs: &mut dyn Iterator<Item = &Signature>| {
+            sigs.map(|s| {
+                let n = u8::from(s.typ());
+                RNP_SIGNATURE_TYPES.iter().find(|(id, _)| *id == n)
+                    .map(|(_, name)| name.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            })
+                .collect::<BTreeSet<_>>()
+        };
+        let set = |names: &[&str]| {
+            names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>()
+        };
+
+        let ctx = ctx_with_certs(&[&cert]);
+
+        // The signatures of the keys.
+        let key_types = |fp: &openpgp::Fingerprint| {
+            let key = locate(ctx, fp);
+            let mut count = 0;
+            let r = unsafe {
+                rnp_key_get_signature_count(key, &mut count as *mut _)
+            };
+            assert_eq!(r, RNP_SUCCESS);
+            let mut types = BTreeSet::new();
+            for i in 0..count {
+                let mut sig: *mut RnpSignature = std::ptr::null_mut();
+                let r = unsafe {
+                    rnp_key_get_signature_at(key, i, &mut sig as *mut *mut _)
+                };
+                assert_eq!(r, RNP_SUCCESS);
+                types.insert(get_signature_type(sig));
+                let r = unsafe { rnp_signature_handle_destroy(sig) };
+                assert_eq!(r, RNP_SUCCESS);
+            }
+            let r = unsafe { rnp_key_handle_destroy(key) };
+            assert_eq!(r, RNP_SUCCESS);
+            types
+        };
+
+        let primary = key_types(&cert.fingerprint());
+        assert!(primary.contains("key revocation"), "{:?}", primary);
+        assert_eq!(primary, names(&mut cert.primary_key().signatures()));
+
+        let subkey = key_types(&subkey.fingerprint());
+        assert_eq!(subkey, set(&["subkey binding", "subkey revocation"]));
+
+        // The signatures of the user ID.
+        let key = locate(ctx, &cert.fingerprint());
+        let mut uid: *mut RnpUserID = std::ptr::null_mut();
+        let r = unsafe {
+            rnp_key_get_uid_handle_at(key, 0, &mut uid as *mut *mut _)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+        let mut count = 0;
+        let r = unsafe {
+            rnp_uid_get_signature_count(uid, &mut count as *mut _)
+        };
+        assert_eq!(r, RNP_SUCCESS);
+        let mut types = BTreeSet::new();
+        for i in 0..count {
+            let mut sig: *mut RnpSignature = std::ptr::null_mut();
+            let r = unsafe {
+                rnp_uid_get_signature_at(uid, i, &mut sig as *mut *mut _)
+            };
+            assert_eq!(r, RNP_SUCCESS);
+            types.insert(get_signature_type(sig));
+            let r = unsafe { rnp_signature_handle_destroy(sig) };
+            assert_eq!(r, RNP_SUCCESS);
+        }
+        assert_eq!(types, set(&["certification (generic)",
+                                "certification (positive)"]));
+        let r = unsafe { rnp_uid_handle_destroy(uid) };
+        assert_eq!(r, RNP_SUCCESS);
+        let r = unsafe { rnp_key_handle_destroy(key) };
+        assert_eq!(r, RNP_SUCCESS);
+
+        let r = unsafe { rnp_ffi_destroy(ctx) };
+        assert_eq!(r, RNP_SUCCESS);
+        Ok(())
+    }
+
     #[test]
     fn time_to_supersede_cases() {
         let second = Duration::new(1, 0);
