@@ -206,6 +206,21 @@ fn rnp_signature_get_features(sig: *const RnpSignature,
     rnp_success!()
 }
 
+/// Returns the signature's type, using RNP's names.
+///
+/// See `ToRnpId for SignatureType` for the names.
+#[no_mangle] pub unsafe extern "C"
+fn rnp_signature_get_type(sig: *const RnpSignature,
+                          typ: *mut *mut c_char)
+                          -> RnpResult {
+    rnp_function!(rnp_signature_get_type, crate::TRACE);
+    let sig = assert_ptr_ref!(sig);
+    let typ = assert_ptr_mut!(typ);
+
+    *typ = str_to_rnp_buffer(sig.typ().to_rnp_id());
+    rnp_success!()
+}
+
 /// Returns the code and the text of the signature's Reason for
 /// Revocation subpacket.
 ///

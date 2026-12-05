@@ -61,6 +61,7 @@
    - rnp_op_generate_set_v6_key
    - rnp_op_verify_set_flags
    - rnp_signature_get_revocation_reason
+   - rnp_signature_get_type
    - rnp_supported_features
    - rnp_supports_feature
 
