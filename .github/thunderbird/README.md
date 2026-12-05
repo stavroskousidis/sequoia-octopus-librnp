@@ -12,6 +12,7 @@ The workflow runs Thunderbird's own OpenPGP tests twice with the same Thunderbir
 | `run-tests.sh` | Runs `mach test --headless` on `comm/mail/extensions/openpgp/test` and `comm/mail/test/browser/openpgp` with whatever is installed as `dist/bin/librnp.so`, records which library that was, and fails if the output shows the wrong one (lines starting with `sequoia-octopus:` in the control, or none in the Octopus run) |
 | `compare-logs.py` | Reads the two structured logs, derives one outcome per test file and run (`pass`, `fail`, `skip`, `no-result`, `absent`), prints a summary with the checks that failed, and compares the outcomes with `expected-results.tsv`. Fails as well if a run reports a crash, an error of the harness or a suite that did not end, whatever the table says |
 | `test-compare-logs.py` | Self-test of `compare-logs.py` on small logs it writes itself: the cases in which the comparison must fail. The job runs it before it clones anything |
+| `test-find-artifact-task.py` | Self-test of `find-artifact-task.py` against a fake Taskcluster, Lando and Mercurial in memory: the builds it must refuse (no build, another task, wrong name, branch, Firefox repository or version, no Firefox revision or no Lando mapping, a missing archive, a source stamp that differs) and the ones it must accept, in both modes. The job runs it before it clones anything |
 | `expected-results.tsv` | The recorded outcomes. The job is green only if a run reproduces every line |
 
 ## How the job gets a Thunderbird without compiling one

@@ -184,8 +184,10 @@ jobs:
         with:
           name: octopus-fedora45-openssl
           path: ${{ runner.temp }}/octopus
-      - name: Self-test of the comparison
-        run: python3 .github/thunderbird/test-compare-logs.py
+      - name: Self-tests of the comparison and of the build lookup
+        run: |
+          python3 .github/thunderbird/test-compare-logs.py
+          python3 .github/thunderbird/test-find-artifact-task.py
       - name: Environment
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
