@@ -414,7 +414,8 @@ jobs:
           set +e
           # One job at a time: parallel linters would download and unpack
           # the same toolchain (mozcheck, for the license linter) at once.
-          "$PYTHON" mach commlint --jobs 1 "${files[@]}" 2>&1 | tee "$LOGS/lint.log"
+          # Warnings are shown; only errors fail.
+          "$PYTHON" mach commlint --jobs 1 --warnings=soft "${files[@]}" 2>&1 | tee "$LOGS/lint.log"
           status=${PIPESTATUS[0]}
           set -e
           echo "mach commlint: exit status $status"

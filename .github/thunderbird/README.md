@@ -38,7 +38,7 @@ Change `PIN_TB_REF` and `PIN_TB_COMMIT` in the workflow, set `PIN_FX_COMMIT` to 
 
 ## Lint
 
-With the input `lint`, the job runs `mach commlint` (Thunderbird's linters: ESLint with Prettier, Stylelint, Fluent, the test manifests, file whitespace and others) on the files that the branch's commits change after its base: the pinned commit for a branch on the pinned release, the commit of upstream `main` for a branch on `main`. Commits whose subject starts with `fork:` are left out. The output is `lint.log` among the logs; an error fails the job.
+With the input `lint`, the job runs `mach commlint` (Thunderbird's linters: ESLint with Prettier, Stylelint, Fluent, the test manifests, file whitespace and others) on the files that the branch's commits change after its base: the pinned commit for a branch on the pinned release, the commit of upstream `main` for a branch on `main`. Commits whose subject starts with `fork:` are left out. Warnings are shown (`--warnings=soft`); only errors fail the job. The output is `lint.log` among the logs.
 
 ## Starting a run by hand
 
