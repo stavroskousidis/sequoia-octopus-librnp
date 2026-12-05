@@ -491,6 +491,42 @@ the format, see [this document].
 
   [this document]: https://docs.rs/sequoia-policy-config/latest/sequoia_policy_config/#format
 
+## Post-Quantum Cryptography
+
+The Octopus supports [RFC 9980] (Post-Quantum Cryptography in
+OpenPGP): ML-KEM-768+X25519, ML-KEM-1024+X448, ML-DSA-65+Ed25519,
+ML-DSA-87+Ed448, SLH-DSA-SHAKE-128s, SLH-DSA-SHAKE-128f, and
+SLH-DSA-SHAKE-256s in v6 keys, and ML-KEM-768+X25519 in v4 encryption
+subkeys.  It reports RNP's names for these algorithms, and enforces
+the rules of RFC 9980 that `sequoia-openpgp` leaves to its users, such
+as the binding of the algorithms to v6 keys (Section 3.5) and the
+minimum digest size of ML-DSA and SLH-DSA signatures (Sections 5.3.1
+and 6.2.1).
+
+Whether these algorithms can be used depends on the cryptographic
+backend.  With `crypto-openssl`, they are available if the Octopus was
+built against OpenSSL 3.5 or later.  The Rust Crypto backend
+(`crypto-rust`) implements them too.  The Nettle, Botan, and CNG
+backends do not.  `rnp_supports_feature` with the type `public key
+algorithm` says what the backend supports.  With a backend that does
+not support them, certificates using these algorithms can still be
+imported, saved, and exported, but a certificate whose primary key
+uses one of them is reported as unusable, and encrypting to a subkey
+using one of them is refused.
+
+The secret key material of keys using these algorithms is never
+looked up on, or handed to, gpg's agent; it lives only in
+Thunderbird's keyring.
+
+Thunderbird 161 itself refuses to import keys whose fingerprint is
+longer than 40 characters, that is v6 keys, and assumes 40-character
+fingerprints elsewhere too.  So Thunderbird needs changes to import,
+show, and use v6 keys, and to generate keys using these algorithms.
+A v4 key with an ML-KEM-768+X25519 encryption subkey passes that
+check.
+
+  [RFC 9980]: https://www.rfc-editor.org/rfc/rfc9980
+
 # Non-Functional Advantages
 
 Sequoia has a number of non-functional advantages relative to RNP.
