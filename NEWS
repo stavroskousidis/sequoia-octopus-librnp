@@ -2,6 +2,68 @@
 #+TITLE: sequoia-octopus-librnp NEWS – history of user-visible changes
 #+STARTUP: content hidestars
 
+* Unreleased changes
+** Notable changes
+   - Support for RFC9980 (Post-Quantum Cryptography in OpenPGP): the
+     composite algorithms ML-KEM-768+X25519, ML-KEM-1024+X448,
+     ML-DSA-65+Ed25519, and ML-DSA-87+Ed448, and the stateless
+     hash-based algorithms SLH-DSA-SHAKE-128s, SLH-DSA-SHAKE-128f,
+     and SLH-DSA-SHAKE-256s, in v6 keys, and ML-KEM-768+X25519 also
+     in v4 encryption subkeys.  Keys using them can be imported,
+     listed, exported, verified with, decrypted with, signed with,
+     encrypted to, generated, protected, unlocked, revoked, and have
+     their expiration changed.  This needs a cryptographic backend
+     that implements these algorithms: OpenSSL 3.5 or later, or the
+     Rust Crypto backend.  Thunderbird itself needs changes to use
+     v6 keys.
+   - Enforce the rules of RFC9980 that sequoia-openpgp leaves to its
+     users: its algorithms are only used in v6 keys, except for
+     ML-KEM-768+X25519 subkeys of v4 keys (Section 3.5); ML-DSA and
+     SLH-DSA signatures use a hash algorithm with a digest of at
+     least 256 bits and are v6 signatures (Sections 5.3.1 and
+     6.2.1), both when verifying and when signing; a v3 PKESK for an
+     ML-KEM composite is only used with AES (Section 4.3.1).
+   - A message is only encrypted to the post-quantum encryption keys
+     of a certificate that has a usable one.
+   - The secret key material of keys using the algorithms of RFC9980
+     is never looked up on, or handed to, gpg's agent.
+   - v6 secret keys are protected using AEAD (AES-256 and OCB) with
+     the iterated and salted S2K.  v4 keys are protected as before.
+   - Report RNP 0.18.1 as the version of the API that we implement.
+   - rnp_key_get_alg and rnp_recipient_get_alg report RNP's names for
+     X25519, X448, Ed25519, and Ed448 keys (RFC9580) and for the
+     algorithms of RFC9980, instead of "unknown".  rnp_key_get_bits
+     reports a size for the algorithms of RFC9980.  Keys using X25519,
+     X448, Ed25519, Ed448, or the algorithms of RFC9980, for which
+     GnuPG defines no keygrip, get one like in RNP (the SHA-1 digest of
+     the algorithm-specific part of the public key), so that
+     Thunderbird, which enumerates the keyring by keygrip, sees them.
+   - The ASCII Armor that we write, except for messages using the
+     Cleartext Signature Framework, ends its lines with CRLF, like
+     RNP's.
+   - Secret key material is only decrypted if the policy accepts the
+     S2K parameters.  This needs sequoia-openpgp 2.5.1.
+** Notable fixes
+   - When a key's expiration was changed twice within a second, the
+     second change took effect only by chance.
+   - rnp_key_remove_signatures no longer drops the components of a
+     certificate that Sequoia does not understand.
+   - Secret key packets that Sequoia cannot parse, for instance those
+     of an unknown algorithm, are no longer written to the public
+     keyring.
+   - rnp_key_export_revocation includes the primary key in the
+     revocation certificate of a v6 key, as RFC9580 requires, and
+     rnp_import_signatures accepts such a revocation certificate.
+** New functionality
+   - rnp_key_get_revocation_signature
+   - rnp_key_get_version
+   - rnp_op_encrypt_prefer_pqc_enc_subkey
+   - rnp_op_generate_set_v6_key
+   - rnp_op_verify_set_flags
+   - rnp_signature_get_revocation_reason
+   - rnp_supported_features
+   - rnp_supports_feature
+
 * Changes in 1.11.0
 ** Notable changes
    - Ported to sequoia-openpgp 2.  This brings in the machinery to
