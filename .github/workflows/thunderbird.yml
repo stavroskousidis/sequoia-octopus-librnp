@@ -35,6 +35,19 @@
 # inputs; the Taskcluster task must be a build whose compiled code fits
 # that source.
 #
+# A branch based on Thunderbird's `main` (whose .gecko_rev.yml names no
+# Firefox revision, for example `upstream/rfc9980` of the Thunderbird fork)
+# is tested with Mozilla's shippable comm-central build of the commit of
+# upstream `main` that the branch is based on, or of the nearest commit
+# before it that has one, and with the Firefox commit of that build. Such a
+# run is never compared with the recorded results, which are those of the
+# pin.
+#
+# With the input `lint`, the job also runs `mach commlint` on the files
+# that the branch's commits change after its base (the pinned commit, or
+# the commit of upstream `main`), leaving out commits whose subject starts
+# with "fork:". A lint error fails the job.
+#
 # Runs on pull requests into `pqc`, on pushes to `pqc`, and on request.
 # One run takes about a quarter of an hour.
 
@@ -59,12 +72,17 @@ on:
       tests:
         description: Test paths for mach test, separated by spaces (empty means the two OpenPGP directories; other paths are run for information and not compared with the recorded results)
         default: ""
+      lint:
+        description: Also run mach commlint on the files the branch changes after its base
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: thunderbird-${{ github.ref }}
+  # Runs started by hand for different Thunderbirds do not cancel each other.
+  group: thunderbird-${{ github.ref }}-${{ inputs.thunderbird_repository }}-${{ inputs.thunderbird_ref }}-${{ inputs.artifact_task }}-${{ inputs.tests }}-${{ inputs.lint }}
   cancel-in-progress: true
 
 defaults:
@@ -133,6 +151,8 @@ jobs:
       INPUT_TB_REF: ${{ inputs.thunderbird_ref }}
       INPUT_ARTIFACT_TASK: ${{ inputs.artifact_task }}
       INPUT_TESTS: ${{ inputs.tests }}
+      INPUT_LINT: ${{ inputs.lint }}
+      UPSTREAM_TB_REPOSITORY: thunderbird/thunderbird-desktop
       SRC: /mozilla/src
       OBJ: /mozilla/src/obj-artifact
       LOGS: /mozilla/logs
@@ -164,8 +184,10 @@ jobs:
         with:
           name: octopus-fedora45-openssl
           path: ${{ runner.temp }}/octopus
-      - name: Self-test of the comparison
-        run: python3 .github/thunderbird/test-compare-logs.py
+      - name: Self-tests of the comparison and of the build lookup
+        run: |
+          python3 .github/thunderbird/test-compare-logs.py
+          python3 .github/thunderbird/test-find-artifact-task.py
       - name: Environment
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -196,7 +218,7 @@ jobs:
           sha256sum "$RUNNER_TEMP/octopus/libsequoia_octopus_librnp.so"
           ldd "$RUNNER_TEMP/octopus/libsequoia_octopus_librnp.so"
           mkdir -p /mozilla "$LOGS"
-      - name: Thunderbird and Firefox sources
+      - name: Thunderbird source
         run: |
           start=$(date +%s)
           git clone --quiet --depth 1 --branch "$TB_REF" \
@@ -211,35 +233,95 @@ jobs:
           gecko_rev=$(sed -n 's/^GECKO_HEAD_REV: *//p' /mozilla/comm/.gecko_rev.yml)
           tb_version=$(cat /mozilla/comm/mail/config/version.txt)
           echo "Thunderbird version: $tb_version (display: $(cat /mozilla/comm/mail/config/version_display.txt))"
-          git clone --quiet --depth 1 --branch "$fx_ref" \
-            https://github.com/mozilla-firefox/firefox "$SRC"
-          fx_commit=$(git -C "$SRC" rev-parse HEAD)
-          echo "Firefox: mozilla-firefox/firefox $fx_ref at $fx_commit"
-          if [ "$TB_REPOSITORY" = "$PIN_TB_REPOSITORY" ] && [ "$TB_REF" = "$PIN_TB_REF" ]; then
-            test "$fx_commit" = "$PIN_FX_COMMIT"
+          # main pins no Firefox revision: the build decides it (trunk).
+          trunk=false
+          if [ -z "$gecko_rev" ]; then
+            test "$fx_ref" = default
+            trunk=true
           fi
-          mv /mozilla/comm "$SRC/comm"
+          echo "trunk: $trunk"
+          # The base of the branch, for the build of main and for the lint:
+          # on main the commit of upstream main the branch is based on, on
+          # a release the pinned commit.
+          comm_base=""
+          if [ "$trunk" = true ] || [ "$INPUT_LINT" = true ]; then
+            git -C /mozilla/comm fetch --quiet --depth 300 origin "$TB_REF"
+            if [ "$trunk" = true ]; then
+              git -C /mozilla/comm fetch --quiet --depth 300 \
+                "https://github.com/$UPSTREAM_TB_REPOSITORY" main:refs/remotes/upstream/main
+              echo "upstream main: $(git -C /mozilla/comm rev-parse upstream/main)"
+              comm_base=$(git -C /mozilla/comm merge-base HEAD upstream/main)
+              git -C /mozilla/comm rev-list --first-parent --max-count=60 "$comm_base" \
+                > "$RUNNER_TEMP/trunk-ancestors"
+            else
+              git -C /mozilla/comm merge-base --is-ancestor "$PIN_TB_COMMIT" HEAD
+              comm_base=$PIN_TB_COMMIT
+            fi
+            echo "base: $comm_base"
+            echo "commits after the base:"
+            git -C /mozilla/comm log --format='  %h %s' "$comm_base..HEAD"
+          fi
           {
             echo "TB_COMMIT=$tb_commit"
             echo "TB_VERSION=$tb_version"
             echo "GECKO_REV=$gecko_rev"
+            echo "FX_REF=$fx_ref"
+            echo "TRUNK=$trunk"
+            echo "COMM_BASE=$comm_base"
           } >> "$GITHUB_ENV"
+          echo "clone: $(( $(date +%s) - start )) seconds"
+      - name: Mozilla's build of this Thunderbird
+        run: |
+          if [ "$TRUNK" = true ]; then
+            # The shippable comm-central build of the base, or of the
+            # nearest commit of main before it that has one.
+            "$PYTHON" .github/thunderbird/find-artifact-task.py \
+              --trunk-ancestors "$RUNNER_TEMP/trunk-ancestors" \
+              --version "$TB_VERSION" --task "$INPUT_ARTIFACT_TASK" \
+              --output "$RUNNER_TEMP/artifact-task" \
+              --gecko-output "$RUNNER_TEMP/fx-commit" \
+              --comm-output "$RUNNER_TEMP/comm-build"
+            comm_build=$(cat "$RUNNER_TEMP/comm-build")
+            echo "Files that differ between the source of the build ($comm_build) and the base ($COMM_BASE):"
+            git -C /mozilla/comm diff --stat "$comm_build" "$COMM_BASE" | tail -n 40
+            echo "FX_COMMIT=$(cat "$RUNNER_TEMP/fx-commit")" >> "$GITHUB_ENV"
+          else
+            # Without an input, the pinned task: a branch that carries
+            # patches on top of the pinned tag is tested with the same build.
+            task="${INPUT_ARTIFACT_TASK:-$PIN_ARTIFACT_TASK}"
+            "$PYTHON" .github/thunderbird/find-artifact-task.py \
+              --comm-rev "$TB_COMMIT" --comm-tag "$PIN_TB_REF" \
+              --gecko-rev "$GECKO_REV" --version "$TB_VERSION" \
+              --task "$task" --output "$RUNNER_TEMP/artifact-task"
+          fi
+          cat "$RUNNER_TEMP/artifact-task"
+          echo "MOZ_ARTIFACT_TASK=$(cat "$RUNNER_TEMP/artifact-task")" >> "$GITHUB_ENV"
+      - name: Firefox source
+        run: |
+          start=$(date +%s)
+          if [ "$TRUNK" = true ]; then
+            git init --quiet "$SRC"
+            git -C "$SRC" fetch --quiet --depth 1 https://github.com/mozilla-firefox/firefox "$FX_COMMIT"
+            git -C "$SRC" checkout --quiet FETCH_HEAD
+            fx_commit=$(git -C "$SRC" rev-parse HEAD)
+            test "$fx_commit" = "$FX_COMMIT"
+            echo "Firefox: mozilla-firefox/firefox at $fx_commit (the commit of Mozilla's build)"
+          else
+            git clone --quiet --depth 1 --branch "$FX_REF" \
+              https://github.com/mozilla-firefox/firefox "$SRC"
+            fx_commit=$(git -C "$SRC" rev-parse HEAD)
+            echo "Firefox: mozilla-firefox/firefox $FX_REF at $fx_commit"
+            if [ "$TB_REPOSITORY" = "$PIN_TB_REPOSITORY" ] && [ "$TB_REF" = "$PIN_TB_REF" ]; then
+              test "$fx_commit" = "$PIN_FX_COMMIT"
+            fi
+          fi
+          git -C "$SRC" log -1 --format='  %cI %s'
+          mv /mozilla/comm "$SRC/comm"
           echo "clone: $(( $(date +%s) - start )) seconds"
           du -sh "$SRC"
           du -sh "$SRC/.git"
           du -sh "$SRC/comm"
           df -h /
-      - name: Mozilla's build of this Thunderbird
-        run: |
-          # Without an input, the pinned task: a branch that carries
-          # patches on top of the pinned tag is tested with the same build.
-          task="${INPUT_ARTIFACT_TASK:-$PIN_ARTIFACT_TASK}"
-          "$PYTHON" .github/thunderbird/find-artifact-task.py \
-            --comm-rev "$TB_COMMIT" --comm-tag "$PIN_TB_REF" \
-            --gecko-rev "$GECKO_REV" --version "$TB_VERSION" \
-            --task "$task" --output "$RUNNER_TEMP/artifact-task"
-          cat "$RUNNER_TEMP/artifact-task"
-          echo "MOZ_ARTIFACT_TASK=$(cat "$RUNNER_TEMP/artifact-task")" >> "$GITHUB_ENV"
       - name: mach bootstrap
         run: |
           export HOME=/root
@@ -309,6 +391,35 @@ jobs:
             --control "$LOGS/control.raw.log" --octopus "$LOGS/octopus.raw.log" \
             --results "$LOGS/results.tsv" --markdown "$LOGS/summary.md" \
             "${expected[@]}"
+      - name: Lint (mach commlint)
+        if: ${{ inputs.lint && !cancelled() }}
+        run: |
+          export HOME=/root
+          # The l10n linter needs Mercurial for its reference strings.
+          dnf -y install mercurial
+          cd "$SRC/comm"
+          # The files that the branch's own commits change after the base,
+          # without the fork's commits, and only those that still exist.
+          git log --format= --name-only --invert-grep --grep='^fork:' "$COMM_BASE..HEAD" \
+            | sort -u | while read -r f; do
+                if [ -n "$f" ] && [ -e "$f" ]; then echo "comm/$f"; fi
+              done > "$LOGS/lint-files.txt"
+          echo "commits:"
+          git log --format='  %h %s' --invert-grep --grep='^fork:' "$COMM_BASE..HEAD"
+          echo "files: $(wc -l < "$LOGS/lint-files.txt")"
+          cat "$LOGS/lint-files.txt"
+          test -s "$LOGS/lint-files.txt"
+          mapfile -t files < "$LOGS/lint-files.txt"
+          cd "$SRC"
+          set +e
+          # One job at a time: parallel linters would download and unpack
+          # the same toolchain (mozcheck, for the license linter) at once.
+          # Warnings are shown; only errors fail.
+          "$PYTHON" mach commlint --jobs 1 --warnings=soft "${files[@]}" 2>&1 | tee "$LOGS/lint.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "mach commlint: exit status $status"
+          exit "$status"
       - name: Summary
         if: always()
         run: |
