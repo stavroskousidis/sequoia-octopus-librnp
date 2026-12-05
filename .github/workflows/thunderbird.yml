@@ -393,6 +393,8 @@ jobs:
         if: ${{ inputs.lint && !cancelled() }}
         run: |
           export HOME=/root
+          # The l10n linter needs Mercurial for its reference strings.
+          dnf -y install mercurial
           cd "$SRC/comm"
           # The files that the branch's own commits change after the base,
           # without the fork's commits, and only those that still exist.
@@ -408,7 +410,9 @@ jobs:
           mapfile -t files < "$LOGS/lint-files.txt"
           cd "$SRC"
           set +e
-          "$PYTHON" mach commlint "${files[@]}" 2>&1 | tee "$LOGS/lint.log"
+          # One job at a time: parallel linters would download and unpack
+          # the same toolchain (mozcheck, for the license linter) at once.
+          "$PYTHON" mach commlint --jobs 1 "${files[@]}" 2>&1 | tee "$LOGS/lint.log"
           status=${PIPESTATUS[0]}
           set -e
           echo "mach commlint: exit status $status"
