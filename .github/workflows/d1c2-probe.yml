@@ -1,0 +1,22 @@
+# Probe of D1c2, fork-only and temporary: which Taskcluster build of
+# comm-central fits upstream Thunderbird main. Reads public services only.
+name: D1c2 probe
+on:
+  push:
+    branches: ['agent/D1c2-probe*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Upstream main
+        run: |
+          git clone -q --filter=blob:none --no-checkout --depth 60 --branch main https://github.com/thunderbird/thunderbird-desktop /tmp/tb
+          git -C /tmp/tb log --format='%H %cI %s' -60 | cut -c1-160
+          git -C /tmp/tb log --format='%H' -60 > /tmp/revs
+          git ls-remote https://github.com/mozilla-firefox/firefox refs/heads/main refs/heads/beta refs/heads/autoland | head
+      - name: Taskcluster
+        run: python3 .github/d1c2/probe.py $(cat /tmp/revs)
